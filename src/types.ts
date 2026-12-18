@@ -1,0 +1,85 @@
+export type PlatformCode = "STM" | "EPC" | "EXT";
+
+export type FilterKey =
+  | "all"
+  | "favorites"
+  | "installed"
+  | "steam"
+  | "epic"
+  | "non-steam"
+  | "hidden"
+  | "duplicates"
+  | "blacklist";
+
+export type SortKey = "playtime" | "title" | "lastPlayed" | "avgFps" | "platform";
+
+export type SortDir = "asc" | "desc";
+
+export type ViewMode = "grid" | "list";
+
+export type CoverMotif = "topo" | "arch" | "strata" | "horizon" | "radial" | "monolith";
+
+export interface GameEntry {
+  id: string;
+  title: string;
+  platform: PlatformCode;
+  sourceLabel: string;
+  playtimeHours: number;
+  avgFps: number | null;
+  lastPlayedIso: string | null;
+  installed: boolean;
+  favorite: boolean;
+  hidden: boolean;
+  blacklisted: boolean;
+  executable: string;
+  launchArgs: string;
+  installDir: string;
+  coverPalette: [string, string, string];
+  coverMotif: CoverMotif;
+  customCoverUrl?: string;
+  mergedPlatforms?: PlatformCode[];
+  steamPlaytimeMin?: number;
+  amdPlaytimeMin?: number;
+  localPlaytimeMin?: number;
+  amdAvgFps?: number | null;
+}
+
+export interface SyncSettings {
+  steamApiKey: string;
+  steamId64: string;
+  amdGmdbPath: string;
+}
+
+export interface SyncReport {
+  steamOk: boolean;
+  steamCount: number;
+  steamPlaytimeUpdated: number;
+  epicOk: boolean;
+  epicCount: number;
+  amdOk: boolean;
+  amdMatched: number;
+  amdInserted: number;
+  amdBlacklisted: number;
+  amdStatusLabel: string;
+  warnings: string[];
+  syncedAtHm: string;
+}
+
+export interface SyncResponse {
+  games: GameEntry[];
+  report: SyncReport;
+}
+
+export interface CustomCssInfo {
+  configDir: string;
+  customCssPath: string;
+  exists: boolean;
+  css: string;
+}
+
+export type ModalState =
+  | { kind: "none" }
+  | { kind: "settings" }
+  | { kind: "edit-metadata"; gameId: string }
+  | { kind: "merge"; gameId: string }
+  | { kind: "add-game" };
