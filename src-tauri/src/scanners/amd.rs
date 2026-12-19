@@ -10,6 +10,62 @@ pub struct AmdGameRecord {
     pub exe_path: String,
     pub playtime_min: i64,
     pub avg_fps: Option<f64>,
+    pub steam_app_id: Option<String>,
+}
+
+/// Extracts the real executable path from a value that may be a quoted command line with arguments.
+pub fn clean_exe_path(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("").trim().to_string();
+    }
+    if Path::new(t).exists() {
+        return t.to_string();
+    }
+    let low = t.to_ascii_lowercase();
+    if let Some(i) = low.find(".exe") {
+        return t[..i + 4].to_string();
+    }
+    t.to_string()
+}
+
+fn digits_after(hay_lower: &str, needle: &str) -> Option<String> {
+    let pos = hay_lower.find(needle)? + needle.len();
+    let digits: String = hay_lower[pos..]
+        .trim_start_matches([' ', '=', ':'])
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!digits.is_empty() && digits.len() <= 12).then_some(digits)
+}
+
+/// Detects `steamappid:<digits>` or a Steam app id field in an AMD entry.
+fn extract_steam_app_id(map: &Map<String, Value>) -> Option<String> {
+    for (k, v) in map {
+        let low = k.to_ascii_lowercase();
+        if matches!(low.as_str(), "steam_app_id" | "steamappid" | "steam_appid" | "steam_id" | "app_id" | "appid") {
+            let s = match v {
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.trim().to_string(),
+                _ => continue,
+            };
+            if !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(s);
+            }
+        }
+    }
+    for v in map.values() {
+        if let Some(s) = v.as_str() {
+            let low = s.to_ascii_lowercase();
+            if let Some(id) = digits_after(&low, "steamappid") {
+                return Some(id);
+            }
+            if let Some(id) = digits_after(&low, "steam://rungameid/") {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 #[derive(Clone, Debug, Default)]
@@ -310,6 +366,7 @@ fn extract_playtime_minutes(map: &Map<String, Value>) -> i64 {
         let is_playtime_key = matches!(
             low.as_str(),
             "play_time_minutes"
+                | "total_played_mins"
                 | "playtimeminutes"
                 | "playtime_min"
                 | "total_playtime_min"
@@ -462,11 +519,13 @@ fn extract_amd_record(map: &Map<String, Value>) -> Option<AmdGameRecord> {
 
     let playtime_min = extract_playtime_minutes(map);
     let avg_fps = extract_avg_fps(map);
+    let steam_app_id = extract_steam_app_id(map);
 
     Some(AmdGameRecord {
         title,
         exe_path,
         playtime_min,
         avg_fps,
+        steam_app_id,
     })
 }

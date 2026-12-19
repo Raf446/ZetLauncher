@@ -37,6 +37,8 @@ export interface GameEntry {
   coverPalette: [string, string, string];
   coverMotif: CoverMotif;
   customCoverUrl?: string;
+  /** Local cached Steam poster path (not persisted to the DB). */
+  cachedCoverPath?: string;
   mergedPlatforms?: PlatformCode[];
   steamPlaytimeMin?: number;
   amdPlaytimeMin?: number;
@@ -48,6 +50,7 @@ export interface SyncSettings {
   steamApiKey: string;
   steamId64: string;
   amdGmdbPath: string;
+  steamgriddbApiKey?: string;
 }
 
 export interface SyncReport {

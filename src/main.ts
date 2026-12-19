@@ -1,10 +1,15 @@
-import {
+﻿import {
   closeAppWindow,
   createStarterCustomCssFile,
   effectivePlaytimeHours,
+  ensureGameCover,
+  getRunningGame,
   getSyncSettings,
   isTauriRuntime,
   launchGameProcess,
+  openGameDir,
+  stopGameProcess,
+  subscribeGameEvents,
   loadOptionalCustomCss,
   minimizeAppWindow,
   openFolderTarget,
@@ -17,7 +22,12 @@ import {
   syncSteam,
   toggleMaximizeAppWindow,
 } from "./backend";
-import { getCoverUrl } from "./covers";
+import {
+  getCoverUrl,
+  getFallbackCoverUrl,
+  installCoverImageHandlers,
+  isLandscapeCoverUrl,
+} from "./covers";
 import { INITIAL_GAMES } from "./data";
 import { icons } from "./icons";
 import type {
@@ -275,8 +285,13 @@ function sortGames(list: GameEntry[], sortKey: SortKey, sortDir: SortDir): GameE
   });
 }
 
+function formatPlaytime(hours: number): string {
+  const mins = Math.round(Math.max(0, hours) * 60);
+  return mins < 60 ? `${mins}m` : `${Math.round(mins / 60)}h`;
+}
+
 function formatCardStats(game: GameEntry): string {
-  const hours = `${Math.round(effectivePlaytimeHours(game))}h`;
+  const hours = formatPlaytime(effectivePlaytimeHours(game));
   const fps = game.avgFps !== null ? `${Math.round(game.avgFps)} fps` : "N/A fps";
   return `${hours} · ${fps}`;
 }
@@ -318,7 +333,7 @@ const initialData = loadInitialBrowserFallback();
 const state: AppState = {
   games: initialData.games,
   catalogOrigin: initialData.origin,
-  activeFilter: "all",
+  activeFilter: "installed",
   searchQuery: "",
   viewMode: "grid",
   sortKey: "playtime",
@@ -333,6 +348,7 @@ const state: AppState = {
     steamApiKey: "",
     steamId64: "",
     amdGmdbPath: "",
+    steamgriddbApiKey: "",
   },
   moreMenuOpen: false,
   sidebarDrawerOpen: false,
@@ -697,6 +713,8 @@ function renderPosterGrid(visibleGames: GameEntry[]): string {
       const selected = game.id === state.selectedGameId;
       const isRunning = game.id === state.runningGameId;
       const cover = getCoverUrl(game);
+      const fallback = getFallbackCoverUrl(game);
+      const landscape = isLandscapeCoverUrl(cover);
 
       let topChip = "";
       if (isRunning) {
@@ -719,8 +737,9 @@ function renderPosterGrid(visibleGames: GameEntry[]): string {
           data-game-id="${escapeHtml(game.id)}"
           aria-selected="${selected ? "true" : "false"}"
         >
-          <div class="poster-art-wrap">
-            <img class="poster-art" src="${cover}" alt="" loading="lazy" />
+          <div class="poster-art-wrap${landscape ? " is-landscape" : ""}">
+            <img class="poster-art-bg" src="${cover}" data-fallback="${fallback}" alt="" aria-hidden="true" />
+            <img class="poster-art" src="${cover}" data-fallback="${fallback}" alt="" loading="lazy" />
             <div class="poster-badges-top">
               ${topChip}
               ${favPin}
@@ -774,12 +793,12 @@ function renderGamesTable(visibleGames: GameEntry[]): string {
         >
           <td>
             <div class="td-title-cell">
-              <img class="td-mini-cover" src="${cover}" alt="" loading="lazy" />
+              <img class="td-mini-cover" src="${cover}" data-fallback="${getFallbackCoverUrl(game)}" alt="" loading="lazy" />
               <span class="td-title-text">${escapeHtml(game.title)}</span>
             </div>
           </td>
           <td>${renderPlatformPill(game.platform)}</td>
-          <td class="td-num">${Math.round(effectivePlaytimeHours(game))}h</td>
+          <td class="td-num">${formatPlaytime(effectivePlaytimeHours(game))}</td>
           <td class="td-num">${fpsText}</td>
           <td class="td-num">${escapeHtml(formatLastPlayed(game.lastPlayedIso))}</td>
           <td class="td-num">${escapeHtml(statusText)}</td>
@@ -860,10 +879,12 @@ function renderInspector(): void {
       <button type="button" class="btn btn-icon inspector-mobile-close" id="btn-close-inspector" aria-label="Close game inspector">
         ${icons.close}
       </button>
-      <img class="inspector-banner-img" src="${cover}" alt="" />
+      <img class="inspector-banner-img" src="${cover}" data-fallback="${getFallbackCoverUrl(game)}" alt="" />
       <div class="inspector-banner-scrim"></div>
       <div class="inspector-banner-content">
-        <img class="inspector-thumb" src="${cover}" alt="${escapeHtml(game.title)} cover" />
+        <div class="inspector-thumb-wrap">
+          <img class="inspector-thumb" src="${cover}" data-fallback="${getFallbackCoverUrl(game)}" alt="${escapeHtml(game.title)} cover" />
+        </div>
         <div class="inspector-headings">
           <h2 class="inspector-title">${escapeHtml(game.title)}</h2>
           <div class="inspector-subtitle">
@@ -915,7 +936,7 @@ function renderInspector(): void {
       <div class="stats-grid" aria-label="Game telemetry">
         <div class="stat-card">
           <span class="stat-label">Playtime</span>
-          <span class="stat-value">${effectivePlaytimeHours(game).toFixed(1)} h</span>
+          <span class="stat-value">${effectivePlaytimeHours(game) * 60 < 60 ? formatPlaytime(effectivePlaytimeHours(game)) : `${effectivePlaytimeHours(game).toFixed(1)} h`}</span>
         </div>
         <div class="stat-card">
           <span class="stat-label">Avg FPS</span>
@@ -1113,6 +1134,17 @@ function renderModal(): void {
                 value="${escapeHtml(state.syncSettings.amdGmdbPath)}"
               />
             </div>
+            <div class="field-group">
+              <label class="field-label" for="settings-steamgriddb-key">SteamGridDB API Key (optional, local-only · 600×900 Non-Steam covers)</label>
+              <input
+                id="settings-steamgriddb-key"
+                class="field-input mono-path"
+                type="password"
+                placeholder="Optional key from steamgriddb.com/profile/preferences/api"
+                autocomplete="off"
+                value="${escapeHtml(state.syncSettings.steamgriddbApiKey ?? "")}"
+              />
+            </div>
             <div class="pane-controls">
               <button type="button" class="btn" id="btn-save-sync-settings">Save Scanner Settings</button>
             </div>
@@ -1217,7 +1249,7 @@ function renderModal(): void {
     const optionsHtml = candidates
       .map(
         (c) =>
-          `<option value="${escapeHtml(c.id)}">${escapeHtml(c.title)} [${c.platform}] (${Math.round(c.playtimeHours)}h)</option>`
+          `<option value="${escapeHtml(c.id)}">${escapeHtml(c.title)} [${c.platform}] (${formatPlaytime(c.playtimeHours)})</option>`
       )
       .join("");
 
@@ -1389,6 +1421,7 @@ async function runLibrarySync(simulateError = false, scope: SyncScope = "all"): 
   } finally {
     state.isSyncing = false;
     updateWorkspaceRegions();
+    void hydrateCovers();
   }
 }
 
@@ -1397,6 +1430,11 @@ async function handlePlayOrStop(): Promise<void> {
   if (!game) return;
 
   if (state.runningGameId === game.id) {
+    if (isTauriRuntime()) {
+      const res = await stopGameProcess();
+      if (!res.ok) pushToast(res.message);
+      return; // game-running-changed clears the state once the process exits
+    }
     state.runningGameId = null;
     pushToast(`Stopped ${game.title}`);
     updateWorkspaceRegions();
@@ -1405,7 +1443,12 @@ async function handlePlayOrStop(): Promise<void> {
 
   const exe = state.draftExe.trim() || game.executable;
   const args = state.draftArgs.trim();
-  const result = await launchGameProcess(exe, args);
+  if (isTauriRuntime() && (exe !== game.executable || args !== game.launchArgs)) {
+    game.executable = exe;
+    game.launchArgs = args;
+    await persistGames(state.games, state.catalogOrigin);
+  }
+  const result = await launchGameProcess(game.id, exe, args);
   if (!result.ok) {
     state.syncError = result.message;
     updateWorkspaceRegions();
@@ -1414,9 +1457,72 @@ async function handlePlayOrStop(): Promise<void> {
 
   state.runningGameId = game.id;
   game.lastPlayedIso = new Date().toISOString();
-  await persistGames(state.games, state.catalogOrigin);
+  if (!isTauriRuntime()) await persistGames(state.games, state.catalogOrigin);
   pushToast(`Running ${game.title}`);
   updateWorkspaceRegions();
+}
+
+const coverPathById = new Map<string, string>();
+const coverInFlight = new Set<string>();
+
+async function hydrateCovers(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  for (const g of state.games) {
+    const known = coverPathById.get(g.id);
+    if (known) g.cachedCoverPath = known;
+  }
+  const pending = state.games.filter(
+    (g) =>
+      !g.blacklisted &&
+      !g.customCoverUrl?.trim() &&
+      !g.cachedCoverPath &&
+      !coverInFlight.has(g.id)
+  );
+  if (pending.length === 0) return;
+
+  let changed = false;
+  const queue = [...pending];
+  const worker = async (): Promise<void> => {
+    for (let g = queue.shift(); g; g = queue.shift()) {
+      coverInFlight.add(g.id);
+      try {
+        const path = await ensureGameCover(g.id);
+        if (path) {
+          coverPathById.set(g.id, path);
+          g.cachedCoverPath = path;
+          changed = true;
+        }
+      } finally {
+        coverInFlight.delete(g.id);
+      }
+    }
+  };
+  await Promise.all([worker(), worker(), worker(), worker()]);
+  if (changed) updateWorkspaceRegions();
+}
+
+async function wireGameEvents(): Promise<void> {
+  await subscribeGameEvents({
+    onRunningChanged: (game) => {
+      state.runningGameId = game?.id ?? null;
+      updateWorkspaceRegions();
+    },
+    onSessionEnded: (ended) => {
+      const game = state.games.find((g) => g.id === ended.id);
+      if (game) {
+        game.localPlaytimeMin = ended.localPlaytimeMin;
+        game.lastPlayedIso = ended.lastPlayedIso;
+        game.playtimeHours = effectivePlaytimeHours(game);
+      }
+      pushToast(`${ended.title}: +${ended.minutes} min played`);
+      updateWorkspaceRegions();
+    },
+  });
+  const running = await getRunningGame();
+  if (running) {
+    state.runningGameId = running.id;
+    updateWorkspaceRegions();
+  }
 }
 
 function attachDelegatedEvents(): void {
@@ -1606,7 +1712,9 @@ function attachDelegatedEvents(): void {
     if (target.closest("#btn-inspector-folder")) {
       const game = state.games.find((g) => g.id === state.selectedGameId);
       if (game) {
-        const res = await openFolderTarget(game.installDir || game.executable);
+        const res = isTauriRuntime()
+          ? await openGameDir(game.id)
+          : await openFolderTarget(game.installDir || game.executable);
         pushToast(res.message);
       }
       return;
@@ -1662,6 +1770,7 @@ function attachDelegatedEvents(): void {
             : `Restored ${game.title} from Blacklist`
         );
         updateWorkspaceRegions();
+        if (!game.blacklisted) void hydrateCovers();
       }
       return;
     }
@@ -1685,13 +1794,16 @@ function attachDelegatedEvents(): void {
       const sid = (document.getElementById("settings-steam-id64") as HTMLInputElement | null)?.value ?? "";
       const skey = (document.getElementById("settings-steam-key") as HTMLInputElement | null)?.value ?? "";
       const amdPath = (document.getElementById("settings-amd-path") as HTMLInputElement | null)?.value ?? "";
+      const sgdbKey = (document.getElementById("settings-steamgriddb-key") as HTMLInputElement | null)?.value ?? "";
       state.syncSettings = {
         steamId64: sid.trim(),
         steamApiKey: skey.trim(),
         amdGmdbPath: amdPath.trim(),
+        steamgriddbApiKey: sgdbKey.trim(),
       };
       await saveSyncSettings(state.syncSettings);
       pushToast("Saved scanner settings");
+      void hydrateCovers();
       return;
     }
 
@@ -1830,6 +1942,7 @@ function attachDelegatedEvents(): void {
       state.modal = { kind: "none" };
       await persistGames(state.games, state.catalogOrigin);
       updateWorkspaceRegions();
+      void hydrateCovers();
       pushToast(`Updated metadata for ${game.title}`);
       return;
     }
@@ -1895,6 +2008,7 @@ function attachDelegatedEvents(): void {
       syncInspectorDraftWithSelection();
       await persistGames(state.games, state.catalogOrigin);
       updateWorkspaceRegions();
+      void hydrateCovers();
       pushToast(`Added ${title}`);
     }
   });
@@ -1949,6 +2063,7 @@ function attachDelegatedEvents(): void {
 
 async function bootstrap(): Promise<void> {
   document.title = "ZetLauncher";
+  installCoverImageHandlers();
   const app = document.getElementById("app");
   if (!app) return;
 
@@ -1973,6 +2088,8 @@ async function bootstrap(): Promise<void> {
     } finally {
       state.isSyncing = false;
       updateWorkspaceRegions();
+      void wireGameEvents();
+      void hydrateCovers();
     }
   }
 }

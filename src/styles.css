@@ -677,11 +677,39 @@ textarea {
   overflow: hidden;
 }
 
+.poster-art-bg {
+  display: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  filter: blur(18px) brightness(0.45);
+  transform: scale(1.2);
+  pointer-events: none;
+  z-index: 0;
+}
+
 .poster-art {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: center;
   display: block;
+}
+
+.poster-art-wrap.is-landscape .poster-art-bg {
+  display: block;
+}
+
+.poster-art-wrap.is-landscape .poster-art {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  object-position: center;
+  z-index: 1;
 }
 
 .poster-badges-top {
@@ -689,6 +717,7 @@ textarea {
   top: 8px;
   left: 8px;
   right: 8px;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -872,8 +901,11 @@ textarea {
   height: 39px;
   border-radius: 4px;
   object-fit: cover;
+  object-position: center;
+  display: block;
   flex-shrink: 0;
   border: var(--border-subtle);
+  background-color: var(--bg-inset);
 }
 
 .td-title-text {
@@ -980,14 +1012,22 @@ textarea {
   gap: 12px;
 }
 
-.inspector-thumb {
+.inspector-thumb-wrap {
   width: 58px;
   height: 87px;
   border-radius: var(--radius-md);
-  object-fit: cover;
   border: 1px solid rgba(255, 255, 255, 0.16);
+  overflow: hidden;
   flex-shrink: 0;
   background-color: var(--bg-inset);
+}
+
+.inspector-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
+  display: block;
 }
 
 .inspector-headings {

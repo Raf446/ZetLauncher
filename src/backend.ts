@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
   CoverMotif,
@@ -301,25 +302,84 @@ export async function openFolderTarget(pathStr: string): Promise<{ ok: boolean; 
   return { ok: true, message: `Install path: ${pathStr}` };
 }
 
+export interface RunningGame {
+  id: string;
+  title: string;
+}
+
+export interface SessionEnded {
+  id: string;
+  title: string;
+  minutes: number;
+  localPlaytimeMin: number;
+  lastPlayedIso: string;
+}
+
 export async function launchGameProcess(
+  gameId: string,
   executable: string,
   launchArgs: string
 ): Promise<{ ok: boolean; message: string }> {
-  if (!executable.trim()) {
-    return { ok: false, message: "Executable path is empty. Set a valid binary or store URI first." };
-  }
-
   if (isTauriRuntime()) {
     try {
-      const msg = await invoke<string>("launch_game_target", {
-        executable,
-        launchArgs,
-      });
-      return { ok: true, message: msg };
+      const running = await invoke<RunningGame>("launch_game", { id: gameId });
+      return { ok: true, message: `Launched ${running.title}` };
     } catch (err) {
       return { ok: false, message: String(err) };
     }
   }
 
+  if (!executable.trim()) {
+    return { ok: false, message: "Executable path is empty. Set a valid binary or store URI first." };
+  }
   return { ok: true, message: `Launched ${executable}${launchArgs ? ` ${launchArgs}` : ""}` };
+}
+
+export async function stopGameProcess(): Promise<{ ok: boolean; message: string }> {
+  if (!isTauriRuntime()) return { ok: true, message: "Stopped" };
+  try {
+    await invoke("stop_game");
+    return { ok: true, message: "Stop requested" };
+  } catch (err) {
+    return { ok: false, message: String(err) };
+  }
+}
+
+export async function getRunningGame(): Promise<RunningGame | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<RunningGame | null>("get_running_game");
+}
+
+export async function openGameDir(id: string): Promise<{ ok: boolean; message: string }> {
+  if (!isTauriRuntime()) return { ok: false, message: "Open folder requires the desktop app." };
+  try {
+    await invoke("open_game_dir", { id });
+    return { ok: true, message: "Opened game folder" };
+  } catch (err) {
+    return { ok: false, message: String(err) };
+  }
+}
+
+export async function setGameCover(id: string, path: string): Promise<string> {
+  return invoke<string>("set_game_cover", { id, path });
+}
+
+export async function ensureGameCover(id: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<string | null>("ensure_game_cover", { id });
+  } catch {
+    return null; // keep the geometric SVG plate
+  }
+}
+
+export async function subscribeGameEvents(handlers: {
+  onRunningChanged: (game: RunningGame | null) => void;
+  onSessionEnded: (ended: SessionEnded) => void;
+}): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await listen<RunningGame | null>("game-running-changed", (e) =>
+    handlers.onRunningChanged(e.payload ?? null)
+  );
+  await listen<SessionEnded>("game-session-ended", (e) => handlers.onSessionEnded(e.payload));
 }

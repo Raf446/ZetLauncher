@@ -1,4 +1,7 @@
+pub mod covers;
+pub mod launcher;
 pub mod scanners;
+pub mod tracker;
 
 use rusqlite::{params, Connection};
 use scanners::{
@@ -63,6 +66,8 @@ pub struct SyncSettings {
     pub steam_api_key: String,
     pub steam_id_64: String,
     pub amd_gmdb_path: String,
+    #[serde(default)]
+    pub steamgriddb_api_key: String,
 }
 
 #[derive(Serialize, Clone)]
@@ -97,21 +102,26 @@ fn canonical_db_platform(raw: &str) -> &'static str {
     }
 }
 
-// Enforces Step 2 priority: steam -> max(steam_playtime_min, local_playtime_min); epic/non_steam -> max(amd_playtime_min, local_playtime_min).
+// Synced playtime source: Steam wins whenever it reports time; AMD is only the fallback.
+fn base_playtime_minutes(platform: &str, steam_min: i64, amd_min: i64) -> i64 {
+    if canonical_db_platform(platform) == "steam" && steam_min > 0 {
+        steam_min
+    } else {
+        amd_min.max(0)
+    }
+}
+
+// Displayed playtime = synced base (Steam, else AMD) + minutes tracked locally by ZetLauncher.
 fn effective_playtime_minutes(
     platform: &str,
     steam_min: i64,
     amd_min: i64,
     local_min: i64,
 ) -> i64 {
-    if canonical_db_platform(platform) == "steam" {
-        steam_min.max(local_min).max(0)
-    } else {
-        amd_min.max(local_min).max(0)
-    }
+    base_playtime_minutes(platform, steam_min, amd_min) + local_min.max(0)
 }
 
-fn unix_epoch_to_iso8601(ts: i64) -> Option<String> {
+pub(crate) fn unix_epoch_to_iso8601(ts: i64) -> Option<String> {
     if ts <= 0 {
         return None;
     }
@@ -182,7 +192,7 @@ fn ensure_column_exists(
     Ok(())
 }
 
-fn open_library_db(app: &tauri::AppHandle) -> Result<Connection, String> {
+pub(crate) fn open_library_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let data_dir = app
         .path()
         .app_data_dir()
@@ -192,7 +202,11 @@ fn open_library_db(app: &tauri::AppHandle) -> Result<Connection, String> {
     let db_path = data_dir.join("zetlauncher.db");
     let conn = Connection::open(&db_path)
         .map_err(|e| format!("Failed opening SQLite database {}: {e}", db_path.display()))?;
+    init_schema(&conn)?;
+    Ok(conn)
+}
 
+fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS games (
             id TEXT PRIMARY KEY,
@@ -268,7 +282,7 @@ fn open_library_db(app: &tauri::AppHandle) -> Result<Connection, String> {
         .map_err(|e| format!("Failed seeding blacklist entry {default_exe}: {e}"))?;
     }
 
-    Ok(conn)
+    Ok(())
 }
 
 fn read_sync_settings_from_conn(conn: &Connection) -> SyncSettings {
@@ -284,7 +298,7 @@ fn read_sync_settings_from_conn(conn: &Connection) -> SyncSettings {
     SyncSettings {
         steam_api_key: map.remove("steam_api_key").unwrap_or_default(),
         steam_id_64: map.remove("steam_id_64").unwrap_or_default(),
-        amd_gmdb_path: map.remove("amd_gmdb_path").unwrap_or_default(),
+        amd_gmdb_path: map.remove("amd_gmdb_path").unwrap_or_default(), steamgriddb_api_key: map.remove("steamgriddb_api_key").unwrap_or_default(),
     }
 }
 
@@ -458,11 +472,14 @@ struct ExistingDbRow {
     blacklisted: bool,
     executable: String,
     install_dir: String,
+    steam_app_id: Option<String>,
 }
 
 fn load_existing_rows_for_matching(conn: &Connection) -> Result<Vec<ExistingDbRow>, String> {
     let mut stmt = conn
-        .prepare("SELECT id, title, platform, blacklisted, executable, install_dir FROM games")
+        .prepare(
+            "SELECT id, title, platform, blacklisted, executable, install_dir, steam_app_id FROM games",
+        )
         .map_err(|e| format!("Failed querying rows for AMD matching: {e}"))?;
     let rows = stmt
         .query_map([], |r| {
@@ -473,6 +490,7 @@ fn load_existing_rows_for_matching(conn: &Connection) -> Result<Vec<ExistingDbRo
                 blacklisted: r.get::<_, i32>(3)? != 0,
                 executable: r.get(4)?,
                 install_dir: r.get(5)?,
+                steam_app_id: r.get(6)?,
             })
         })
         .map_err(|e| format!("Failed reading rows for AMD matching: {e}"))?;
@@ -484,6 +502,82 @@ fn load_existing_rows_for_matching(conn: &Connection) -> Result<Vec<ExistingDbRo
     Ok(list)
 }
 
+/// Finds the existing row an AMD entry belongs to. Steam/Epic rows win over non_steam rows.
+fn find_amd_match(
+    existing: &[ExistingDbRow],
+    rec: &scanners::amd::AmdGameRecord,
+    exe: &str,
+) -> Option<usize> {
+    let rec_exe = normalize_exe_path(exe);
+    let rec_title = normalize_game_title(&rec.title);
+    let rank = |row: &ExistingDbRow| -> u8 {
+        match canonical_db_platform(&row.platform) {
+            "steam" | "epic" => 0,
+            _ => 1,
+        }
+    };
+
+    let by_app_id = rec.steam_app_id.as_ref().and_then(|app_id| {
+        existing.iter().position(|row| {
+            canonical_db_platform(&row.platform) == "steam"
+                && (row.steam_app_id.as_deref() == Some(app_id.as_str())
+                    || row.id == format!("stm-{app_id}"))
+        })
+    });
+    if by_app_id.is_some() {
+        return by_app_id;
+    }
+
+    let exe_hit = |row: &ExistingDbRow| -> bool {
+        if rec_exe.is_empty() {
+            return false;
+        }
+        let row_exe = normalize_exe_path(&row.executable);
+        let row_dir = normalize_exe_path(&row.install_dir);
+        (!row_exe.is_empty() && row_exe == rec_exe)
+            || (!row_dir.is_empty() && rec_exe.starts_with(&format!("{row_dir}\\")))
+    };
+    let title_hit = |row: &ExistingDbRow| -> bool {
+        !rec_title.is_empty() && normalize_game_title(&row.title) == rec_title
+    };
+
+    for tier in 0..=1u8 {
+        if let Some(i) = existing.iter().position(|r| rank(r) == tier && exe_hit(r)) {
+            return Some(i);
+        }
+    }
+    for tier in 0..=1u8 {
+        if let Some(i) = existing.iter().position(|r| rank(r) == tier && title_hit(r)) {
+            return Some(i);
+        }
+    }
+    None
+}
+
+/// AMD telemetry accumulated for one library row (several gmdb entries may map to the same game).
+#[derive(Default)]
+struct AmdAgg {
+    minutes: i64,
+    fps_weighted: f64,
+    fps_weight: f64,
+}
+
+impl AmdAgg {
+    fn add(&mut self, rec: &scanners::amd::AmdGameRecord) {
+        let mins = rec.playtime_min.max(0);
+        self.minutes += mins;
+        if let Some(fps) = rec.avg_fps {
+            let w = mins.max(1) as f64;
+            self.fps_weighted += fps * w;
+            self.fps_weight += w;
+        }
+    }
+
+    fn avg_fps(&self) -> Option<f64> {
+        (self.fps_weight > 0.0).then(|| self.fps_weighted / self.fps_weight)
+    }
+}
+
 fn apply_amd_outcome(
     conn: &Connection,
     outcome: &scanners::amd::AmdScanOutcome,
@@ -493,137 +587,127 @@ fn apply_amd_outcome(
     let mut matched_count = 0usize;
     let mut inserted_count = 0usize;
     let mut blacklisted_count = 0usize;
+    let mut groups: HashMap<String, AmdAgg> = HashMap::new();
 
     for (idx, rec) in outcome.records.iter().enumerate() {
-        if matches_blacklist(&rec.exe_path, &rec.title, &blacklist) {
+        let exe = scanners::amd::clean_exe_path(&rec.exe_path);
+        if matches_blacklist(&exe, &rec.title, &blacklist) {
             blacklisted_count += 1;
             continue;
         }
 
-        let rec_norm_exe = normalize_exe_path(&rec.exe_path);
-        let rec_norm_title = normalize_game_title(&rec.title);
-
-        // 1. Prefer matching existing epic or non_steam rows by exe path, install_dir containment, or normalized title.
-        let mut matched_idx = existing.iter().position(|row| {
-            let plat = canonical_db_platform(&row.platform);
-            if plat != "epic" && plat != "non_steam" {
-                return false;
-            }
-            let row_exe = normalize_exe_path(&row.executable);
-            let row_dir = normalize_exe_path(&row.install_dir);
-            let exe_hit = !rec_norm_exe.is_empty()
-                && ((!row_exe.is_empty() && row_exe == rec_norm_exe)
-                    || (!row_dir.is_empty()
-                        && rec_norm_exe.starts_with(&format!("{row_dir}\\"))));
-            let title_hit =
-                !rec_norm_title.is_empty() && normalize_game_title(&row.title) == rec_norm_title;
-            exe_hit || title_hit
-        });
-
-        // 2. If exe physically lives inside an existing Steam game's install_dir, attach AMD FPS to that Steam row instead of duplicating it.
-        if matched_idx.is_none() && !rec_norm_exe.is_empty() {
-            matched_idx = existing.iter().position(|row| {
-                if canonical_db_platform(&row.platform) != "steam" {
-                    return false;
-                }
-                let row_dir = normalize_exe_path(&row.install_dir);
-                !row_dir.is_empty() && rec_norm_exe.starts_with(&format!("{row_dir}\\"))
-            });
-        }
-
-        if let Some(pos) = matched_idx {
+        if let Some(pos) = find_amd_match(&existing, rec, &exe) {
             let target = &existing[pos];
             if target.blacklisted {
                 blacklisted_count += 1;
                 continue;
             }
-            let plat = canonical_db_platform(&target.platform);
-            if plat == "steam" {
-                conn.execute(
-                    "UPDATE games
-                     SET amd_playtime_min = MAX(amd_playtime_min, ?1),
-                         amd_avg_fps = COALESCE(?2, amd_avg_fps),
-                         avg_fps = COALESCE(?2, avg_fps),
-                         playtime_hours = CAST(MAX(steam_playtime_min, local_playtime_min) AS REAL) / 60.0
-                     WHERE id = ?3",
-                    params![rec.playtime_min, rec.avg_fps, target.id],
-                )
-                .map_err(|e| format!("Failed updating Steam AMD FPS for {}: {e}", target.id))?;
-            } else {
-                conn.execute(
-                    "UPDATE games
-                     SET amd_playtime_min = MAX(amd_playtime_min, ?1),
-                         amd_avg_fps = COALESCE(?2, amd_avg_fps),
-                         avg_fps = COALESCE(?2, avg_fps),
-                         playtime_hours = CAST(MAX(MAX(amd_playtime_min, ?1), local_playtime_min) AS REAL) / 60.0
-                     WHERE id = ?3",
-                    params![rec.playtime_min, rec.avg_fps, target.id],
-                )
-                .map_err(|e| format!("Failed updating AMD telemetry for {}: {e}", target.id))?;
-            }
+            groups.entry(target.id.clone()).or_default().add(rec);
             matched_count += 1;
             continue;
         }
 
-        // 3. Unmatched non-blacklisted entry: insert as a new non_steam row.
+        // Raw steamappid entries that match no installed Steam game are noise.
+        if rec.title.trim().to_ascii_lowercase().starts_with("steamappid") {
+            continue;
+        }
+
+        // Unmatched entries become non_steam rows only when the executable exists on disk.
+        let exe_path = Path::new(&exe);
+        if exe.is_empty() || !exe_path.exists() {
+            continue;
+        }
+
+        let rec_norm_title = normalize_game_title(&rec.title);
         let slug_source = if !rec_norm_title.is_empty() {
-            rec_norm_title.clone()
+            rec_norm_title
         } else {
-            exe_basename(&rec.exe_path).replace(".exe", "")
+            exe_basename(&exe).replace(".exe", "")
         };
         if slug_source.is_empty() {
             continue;
         }
 
         let new_id = format!("amd-{slug_source}");
-        let exe_exists = !rec.exe_path.is_empty() && Path::new(&rec.exe_path).exists();
-        let install_dir = Path::new(&rec.exe_path)
+        let install_dir = exe_path
             .parent()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default();
         let (palette, motif) = default_palette_and_motif("non_steam", idx);
         let palette_json = serde_json::to_string(&palette)
             .unwrap_or_else(|_| "[\"#1d1615\",\"#322320\",\"#b86b5e\"]".to_string());
-        let hours = (rec.playtime_min.max(0) as f64) / 60.0;
 
         conn.execute(
-            "INSERT INTO games (
-                id, title, platform, source_label, playtime_hours, avg_fps, installed, blacklisted,
-                executable, launch_args, install_dir, cover_palette_json, cover_motif,
-                amd_playtime_min, amd_avg_fps
-            ) VALUES (?1, ?2, 'non_steam', 'AMD Adrenalin', ?3, ?4, ?5, 0, ?6, '', ?7, ?8, ?9, ?10, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                amd_playtime_min = MAX(games.amd_playtime_min, excluded.amd_playtime_min),
-                amd_avg_fps = COALESCE(excluded.amd_avg_fps, games.amd_avg_fps),
-                avg_fps = COALESCE(excluded.amd_avg_fps, games.avg_fps),
-                playtime_hours = CAST(MAX(MAX(games.amd_playtime_min, excluded.amd_playtime_min), games.local_playtime_min) AS REAL) / 60.0",
-            params![
-                new_id,
-                rec.title,
-                hours,
-                rec.avg_fps,
-                i32::from(exe_exists),
-                rec.exe_path,
-                install_dir,
-                palette_json,
-                motif,
-                rec.playtime_min.max(0),
-            ],
+            "INSERT OR IGNORE INTO games (
+                id, title, platform, source_label, playtime_hours, installed, blacklisted,
+                executable, launch_args, install_dir, cover_palette_json, cover_motif
+            ) VALUES (?1, ?2, 'non_steam', 'AMD Adrenalin', 0, 1, 0, ?3, '', ?4, ?5, ?6)",
+            params![new_id, rec.title, exe, install_dir, palette_json, motif],
         )
         .map_err(|e| format!("Failed inserting AMD non_steam entry {}: {e}", rec.title))?;
 
+        groups.entry(new_id.clone()).or_default().add(rec);
         existing.push(ExistingDbRow {
             id: new_id,
             title: rec.title.clone(),
             platform: "non_steam".to_string(),
             blacklisted: false,
-            executable: rec.exe_path.clone(),
+            executable: exe,
             install_dir,
+            steam_app_id: None,
         });
         inserted_count += 1;
     }
 
+    // AMD columns are rewritten from the full snapshot each sync (idempotent, no double counting).
+    for (id, agg) in &groups {
+        conn.execute(
+            "UPDATE games
+             SET amd_playtime_min = ?1,
+                 amd_avg_fps = COALESCE(?2, amd_avg_fps)
+             WHERE id = ?3",
+            params![agg.minutes, agg.avg_fps(), id],
+        )
+        .map_err(|e| format!("Failed updating AMD telemetry for {id}: {e}"))?;
+    }
+
     Ok((matched_count, inserted_count, blacklisted_count))
+}
+
+
+/// Removes stale auto-imported AMD rows whose executable vanished (unless user-customized)
+/// and flags rows that now match the blacklist. Returns the number of rows removed.
+fn cleanup_stale_amd_rows(conn: &Connection) -> Result<usize, String> {
+    let blacklist = load_blacklist_patterns(conn);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, title, executable, blacklisted FROM games
+             WHERE platform = 'non_steam' AND id LIKE 'amd-%'
+               AND favorite = 0 AND custom_cover_url IS NULL
+               AND launch_args = '' AND local_playtime_min = 0",
+        )
+        .map_err(|e| format!("Failed preparing AMD cleanup query: {e}"))?;
+    let rows: Vec<(String, String, String, bool)> = stmt
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get::<_, i32>(3)? != 0))
+        })
+        .map_err(|e| format!("Failed reading AMD cleanup rows: {e}"))?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut removed = 0usize;
+    for (id, title, executable, is_bl) in rows {
+        let exe = scanners::amd::clean_exe_path(&executable);
+        if exe.is_empty() || !Path::new(&exe).exists() {
+            conn.execute("DELETE FROM games WHERE id = ?1", params![id])
+                .map_err(|e| format!("Failed removing stale AMD row {id}: {e}"))?;
+            removed += 1;
+        } else if !is_bl && matches_blacklist(&exe, &title, &blacklist) {
+            conn.execute("UPDATE games SET blacklisted = 1 WHERE id = ?1", params![id])
+                .map_err(|e| format!("Failed blacklisting AMD row {id}: {e}"))?;
+        }
+    }
+    Ok(removed)
 }
 
 fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
@@ -793,6 +877,7 @@ fn sync_amd(app: tauri::AppHandle) -> Result<SyncResponse, String> {
     let settings = read_sync_settings_from_conn(&conn);
     let amd_out = scan_amd_gmdb(Some(&settings.amd_gmdb_path));
     let (matched, inserted, blacklisted) = if amd_out.source_found {
+        cleanup_stale_amd_rows(&conn)?;
         apply_amd_outcome(&conn, &amd_out)?
     } else {
         (0, 0, 0)
@@ -844,6 +929,7 @@ async fn sync_all(app: tauri::AppHandle) -> Result<SyncResponse, String> {
     let steam_updated = apply_steam_outcome(&conn, &steam_out)?;
     apply_epic_outcome(&conn, &epic_out)?;
     let (amd_matched, amd_inserted, amd_blacklisted) = if amd_out.source_found {
+        cleanup_stale_amd_rows(&conn)?;
         apply_amd_outcome(&conn, &amd_out)?
     } else {
         (0, 0, 0)
@@ -906,7 +992,7 @@ fn save_sync_settings(app: tauri::AppHandle, settings: SyncSettings) -> Result<(
     for (k, v) in [
         ("steam_api_key", settings.steam_api_key.trim()),
         ("steam_id_64", settings.steam_id_64.trim()),
-        ("amd_gmdb_path", settings.amd_gmdb_path.trim()),
+        ("amd_gmdb_path", settings.amd_gmdb_path.trim()), ("steamgriddb_api_key", settings.steamgriddb_api_key.trim()),
     ] {
         conn.execute(
             "INSERT INTO settings (key, value) VALUES (?1, ?2)
@@ -957,13 +1043,10 @@ fn save_library_db(app: tauri::AppHandle, games: Vec<StoredGameEntry>) -> Result
 
         // If user edited playtime_hours manually above tracked scanner minutes, reflect in local_playtime_min.
         let manual_min = (g.playtime_hours.max(0.0) * 60.0).round() as i64;
-        let synced_floor = if db_platform == "steam" {
-            g.steam_playtime_min
-        } else {
-            g.amd_playtime_min
-        };
-        let local_min = if manual_min > synced_floor.max(g.local_playtime_min) {
-            manual_min
+        let base_min = base_playtime_minutes(db_platform, g.steam_playtime_min, g.amd_playtime_min);
+        let current_eff = base_min + g.local_playtime_min.max(0);
+        let local_min = if manual_min > current_eff + 1 {
+            manual_min - base_min
         } else {
             g.local_playtime_min
         };
@@ -1118,51 +1201,110 @@ fn open_folder_in_shell(target_path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn launch_game_target(executable: String, launch_args: String) -> Result<String, String> {
-    let trimmed = executable.trim();
-    if trimmed.is_empty() {
-        return Err("Executable path is empty.".to_string());
+fn launch_game(app: tauri::AppHandle, id: String) -> Result<tracker::RunningGame, String> {
+    if app.state::<tracker::TrackerState>().running().is_some() {
+        return Err("A game is already running.".to_string());
     }
+    let row = {
+        let conn = open_library_db(&app)?;
+        launcher::load_launch_row(&conn, &id)?
+    };
+    let outcome = launcher::launch(&row)?;
+    tracker::start(&app, row.id.clone(), row.title.clone(), outcome);
+    Ok(tracker::RunningGame { id: row.id, title: row.title })
+}
 
-    if trimmed.starts_with("steam://") || trimmed.starts_with("com.epicgames.launcher://") {
-        #[cfg(target_os = "windows")]
-        {
-            Command::new("cmd")
-                .args(["/C", "start", "", trimmed])
-                .spawn()
-                .map_err(|e| format!("Failed launching store URI: {e}"))?;
-            return Ok(format!("Dispatched URI {trimmed}"));
-        }
-    }
+#[tauri::command]
+fn stop_game(app: tauri::AppHandle) -> Result<(), String> {
+    tracker::stop(&app)
+}
 
-    let exe_path = Path::new(trimmed);
-    if !exe_path.exists() {
-        return Err(format!("Executable not found on disk: {trimmed}"));
-    }
+#[tauri::command]
+fn get_running_game(app: tauri::AppHandle) -> Option<tracker::RunningGame> {
+    app.state::<tracker::TrackerState>().running()
+}
 
-    let mut cmd = Command::new(exe_path);
-    if let Some(parent) = exe_path.parent() {
-        if parent.is_dir() {
-            cmd.current_dir(parent);
-        }
+#[tauri::command]
+fn open_game_dir(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let row = {
+        let conn = open_library_db(&app)?;
+        launcher::load_launch_row(&conn, &id)?
+    };
+    let install = PathBuf::from(row.install_dir.trim());
+    if !row.install_dir.trim().is_empty() && install.is_dir() {
+        return launcher::open_dir(&install);
     }
-    for part in launch_args.split_whitespace() {
-        cmd.arg(part);
+    let exe = PathBuf::from(row.executable.trim());
+    match exe.parent() {
+        Some(p) if !row.executable.contains("://") => launcher::open_dir(p),
+        _ => Err("No install directory known for this game.".to_string()),
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed launching process: {e}"))?;
+}
 
-    Ok(format!("Started {trimmed}"))
+/// Returns the cached local poster path (downloading Steam art if needed), or None for the SVG fallback.
+#[tauri::command]
+async fn ensure_game_cover(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    let (custom, app_id, title, sgdb_key) = {
+        let conn = open_library_db(&app)?;
+        let (custom, app_id, title) = conn
+            .query_row(
+                "SELECT custom_cover_url, steam_app_id, title FROM games WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .map_err(|e| format!("Game {id} not found: {e}"))?;
+        (custom, app_id, title, read_sync_settings_from_conn(&conn).steamgriddb_api_key)
+    };
+    if custom.as_deref().is_some_and(|c| !c.trim().is_empty()) {
+        return Ok(None);
+    }
+    let app_id = app_id
+        .filter(|a| !a.is_empty())
+        .or_else(|| id.strip_prefix("stm-").map(str::to_string));
+    let path = covers::ensure_cover(&data_dir, &id, app_id.as_deref(), &title, &sgdb_key).await?;
+    Ok(path.map(|p| p.to_string_lossy().to_string()))
+}
+#[tauri::command]
+fn set_game_cover(app: tauri::AppHandle, id: String, path: String) -> Result<String, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    let dest = covers::set_custom_cover(&data_dir, &id, &path)?;
+    let dest_str = dest.to_string_lossy().to_string();
+    let conn = open_library_db(&app)?;
+    conn.execute(
+        "UPDATE games SET custom_cover_url = ?1 WHERE id = ?2",
+        params![dest_str, id],
+    )
+    .map_err(|e| format!("Failed saving cover for {id}: {e}"))?;
+    Ok(dest_str)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(tracker::TrackerState::default())
         .invoke_handler(tauri::generate_handler![
             load_custom_css,
             create_starter_custom_css,
             open_folder_in_shell,
-            launch_game_target,
+            launch_game,
+            stop_game,
+            get_running_game,
+            open_game_dir,
+            ensure_game_cover,
+            set_game_cover,
             load_library_db,
             sync_library_db,
             save_library_db,
@@ -1175,4 +1317,62 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running ZetLauncher");
+}
+
+#[cfg(test)]
+mod verify_real_data {
+    use super::*;
+
+    fn fmt_playtime(min: i64) -> String {
+        if min < 60 {
+            format!("{min}m")
+        } else {
+            format!("{:.1}h", min as f64 / 60.0)
+        }
+    }
+
+    /// Manual: `cargo test merged_library_table -- --ignored --nocapture` (uses this PC's real data).
+    #[test]
+    #[ignore]
+    fn merged_library_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_schema(&conn).unwrap();
+
+        let mut api_key = String::new();
+        let mut steam_id = String::new();
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            let real = Path::new(&appdata).join("com.zetlauncher.desktop").join("zetlauncher.db");
+            if let Ok(rc) = Connection::open_with_flags(&real, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) {
+                let s = read_sync_settings_from_conn(&rc);
+                api_key = s.steam_api_key;
+                steam_id = s.steam_id_64;
+            }
+        }
+
+        let steam = tauri::async_runtime::block_on(scan_steam(Some(&api_key), Some(&steam_id)));
+        apply_steam_outcome(&conn, &steam).unwrap();
+        apply_epic_outcome(&conn, &scan_epic()).unwrap();
+        let amd = scan_amd_gmdb(None);
+        println!("AMD source_found={} records={} warnings={:?}", amd.source_found, amd.records.len(), amd.warnings);
+        cleanup_stale_amd_rows(&conn).unwrap();
+        let (m, i, b) = apply_amd_outcome(&conn, &amd).unwrap();
+        println!("AMD matched={m} inserted={i} blacklisted={b}");
+
+        let games = query_all_games(&conn).unwrap();
+        println!("\n{:<44}| {:<9}| {:<5}| {:>9}| {:>7}| {:>9}| {:>10}| {}", "title", "platform", "inst", "steam_min", "amd_min", "displayed", "amd_fps", "flags");
+        for g in &games {
+            println!(
+                "{:<44}| {:<9}| {:<5}| {:>9}| {:>7}| {:>9}| {:>10}| {}{}",
+                g.title.chars().take(43).collect::<String>(),
+                g.platform,
+                g.installed,
+                g.steam_playtime_min,
+                g.amd_playtime_min,
+                fmt_playtime((g.playtime_hours * 60.0).round() as i64),
+                g.amd_avg_fps.map(|f| format!("{f:.2}")).unwrap_or_else(|| "-".into()),
+                if g.blacklisted { "BLACKLISTED " } else { "" },
+                if g.hidden { "hidden" } else { "" },
+            );
+        }
+    }
 }

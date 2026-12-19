@@ -7,6 +7,17 @@ use std::io::Read;
 use std::path::Path;
 
 pub const DEFAULT_BLACKLIST_EXES: &[&str] = &[
+    "onenote.exe",
+    "excel.exe",
+    "winword.exe",
+    "powerpnt.exe",
+    "outlook.exe",
+    "msaccess.exe",
+    "spotify.exe",
+    "vlc.exe",
+    "wmplayer.exe",
+    "code.exe",
+    "obs64.exe",
     "brave.exe",
     "chrome.exe",
     "wallpaper32.exe",
@@ -117,7 +128,35 @@ pub fn exe_basename(raw: &str) -> String {
         .to_string()
 }
 
+/// Title keywords for non-game apps, used when the exe path is empty or unresolvable.
+pub fn is_non_game_title(title: &str) -> bool {
+    let t = normalize_game_title(title);
+    if t.is_empty() {
+        return false;
+    }
+    t == "vlc"
+        || t == "vlcmediaplayer"
+        || [
+            "onenote",
+            "spotify",
+            "windowsmediaplayer",
+            "wallpaperengine",
+            "microsoftexcel",
+            "microsoftword",
+            "microsoftpowerpoint",
+        ]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
 pub fn matches_blacklist(exe_path: &str, title: &str, blacklist_patterns: &[String]) -> bool {
+    let unresolved = {
+        let p = exe_path.trim().trim_matches('"');
+        p.is_empty() || !Path::new(p).exists()
+    };
+    if unresolved && is_non_game_title(title) {
+        return true;
+    }
     let norm_path = normalize_exe_path(exe_path);
     let base = exe_basename(exe_path);
     let norm_title = normalize_game_title(title);
