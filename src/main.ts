@@ -3,11 +3,16 @@
   createStarterCustomCssFile,
   effectivePlaytimeHours,
   ensureGameCover,
+  exportSyncJson,
+  getBackupSettings,
   getRunningGame,
   getSyncSettings,
+  importSyncJson,
   isTauriRuntime,
   launchGameProcess,
   openGameDir,
+  saveBackupSettings,
+  sendDiscordBackup,
   stopGameProcess,
   subscribeGameEvents,
   loadOptionalCustomCss,
@@ -31,6 +36,7 @@ import {
 import { INITIAL_GAMES } from "./data";
 import { icons } from "./icons";
 import type {
+  BackupSettings,
   CustomCssInfo,
   FilterKey,
   GameEntry,
@@ -62,6 +68,10 @@ interface AppState {
   amdSyncLabel: string;
   lastSyncReport: SyncReport | null;
   syncSettings: SyncSettings;
+  backupSettings: BackupSettings;
+  backupBusy: "none" | "export" | "import" | "discord" | "save";
+  backupError: string | null;
+  webhookRevealed: boolean;
   moreMenuOpen: boolean;
   sidebarDrawerOpen: boolean;
   inspectorDrawerOpen: boolean;
@@ -350,6 +360,14 @@ const state: AppState = {
     amdGmdbPath: "",
     steamgriddbApiKey: "",
   },
+  backupSettings: {
+    discordWebhookUrl: "",
+    autoBackupDiscord: false,
+    lastSyncStatus: "",
+  },
+  backupBusy: "none",
+  backupError: null,
+  webhookRevealed: false,
   moreMenuOpen: false,
   sidebarDrawerOpen: false,
   inspectorDrawerOpen: false,
@@ -1150,6 +1168,81 @@ function renderModal(): void {
             </div>
             <hr style="border:none;border-top:var(--border-subtle);width:100%;margin:4px 0" />
             <div class="field-group">
+              <span class="settings-section-title">Backup &amp; Sync</span>
+              <p class="settings-helper">
+                Portable metadata backup (<code>zetlauncher-sync.json</code>). Excludes executable paths, cover caches, API keys, and webhook URLs.
+              </p>
+              <div class="pane-controls" style="flex-wrap:wrap;margin-top:2px">
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-export-sync-json"
+                  ${state.backupBusy !== "none" ? "disabled" : ""}
+                >${state.backupBusy === "export" ? "Exporting..." : "Export Sync JSON"}</button>
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-import-sync-json"
+                  ${state.backupBusy !== "none" ? "disabled" : ""}
+                >${state.backupBusy === "import" ? "Importing..." : "Import Sync JSON"}</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="settings-discord-webhook">Discord Webhook Backup (Optional)</label>
+              <p class="settings-helper">
+                Optional: uploads only sanitized <code>zetlauncher-sync.json</code> to your own Discord channel webhook. Never runs unless enabled or clicked below.
+              </p>
+              <div class="input-reveal-row">
+                <input
+                  id="settings-discord-webhook"
+                  class="field-input mono-path"
+                  type="${state.webhookRevealed ? "text" : "password"}"
+                  placeholder="https://discord.com/api/webhooks/..."
+                  autocomplete="off"
+                  spellcheck="false"
+                  value="${escapeHtml(state.backupSettings.discordWebhookUrl)}"
+                />
+                <button
+                  type="button"
+                  class="btn"
+                  id="btn-toggle-webhook-vis"
+                  aria-pressed="${state.webhookRevealed ? "true" : "false"}"
+                >${state.webhookRevealed ? "Hide" : "Show"}</button>
+              </div>
+            </div>
+            <label class="toggle-row" for="settings-auto-backup-discord">
+              <span class="toggle-row-text">Auto-backup to Discord on exit</span>
+              <input
+                id="settings-auto-backup-discord"
+                class="toggle-checkbox"
+                type="checkbox"
+                ${state.backupSettings.autoBackupDiscord ? "checked" : ""}
+              />
+            </label>
+            <div class="pane-controls" style="flex-wrap:wrap">
+              <button
+                type="button"
+                class="btn"
+                id="btn-save-backup-settings"
+                ${state.backupBusy !== "none" ? "disabled" : ""}
+              >${state.backupBusy === "save" ? "Saving..." : "Save Discord Settings"}</button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                id="btn-send-discord-backup"
+                ${state.backupBusy !== "none" ? "disabled" : ""}
+              >${state.backupBusy === "discord" ? "Sending..." : "Send Backup Now"}</button>
+            </div>
+            <div
+              class="backup-status-line${state.backupError ? " backup-status-error" : ""}"
+              id="backup-status-line"
+              role="status"
+            >${escapeHtml(
+              state.backupError ??
+                (state.backupSettings.lastSyncStatus || "Status: No metadata backup exported or imported yet.")
+            )}</div>
+            <hr style="border:none;border-top:var(--border-subtle);width:100%;margin:4px 0" />
+            <div class="field-group">
               <span class="field-label">Library Data & Diagnostics</span>
               <div class="pane-controls" style="flex-wrap:wrap">
                 ${demoBtnHtml}
@@ -1316,6 +1409,25 @@ function renderModal(): void {
       </div>
     `;
   }
+}
+
+function syncOpenSettingsDraftToState(): void {
+  if (state.modal.kind !== "settings") return;
+  const sid = document.getElementById("settings-steam-id64") as HTMLInputElement | null;
+  const skey = document.getElementById("settings-steam-key") as HTMLInputElement | null;
+  const amd = document.getElementById("settings-amd-path") as HTMLInputElement | null;
+  const sgdb = document.getElementById("settings-steamgriddb-key") as HTMLInputElement | null;
+  const css = document.getElementById("settings-custom-css") as HTMLTextAreaElement | null;
+  const wh = document.getElementById("settings-discord-webhook") as HTMLInputElement | null;
+  const auto = document.getElementById("settings-auto-backup-discord") as HTMLInputElement | null;
+
+  if (sid) state.syncSettings.steamId64 = sid.value;
+  if (skey) state.syncSettings.steamApiKey = skey.value;
+  if (amd) state.syncSettings.amdGmdbPath = amd.value;
+  if (sgdb) state.syncSettings.steamgriddbApiKey = sgdb.value;
+  if (css) state.customCssInfo.css = css.value;
+  if (wh) state.backupSettings.discordWebhookUrl = wh.value;
+  if (auto) state.backupSettings.autoBackupDiscord = auto.checked;
 }
 
 function renderToastRegion(): void {
@@ -1638,6 +1750,15 @@ function attachDelegatedEvents(): void {
 
     if (target.closest("#btn-open-settings")) {
       state.sidebarDrawerOpen = false;
+      state.webhookRevealed = false;
+      state.backupError = null;
+      if (isTauriRuntime()) {
+        try {
+          state.backupSettings = await getBackupSettings();
+        } catch {
+          // Keep cached settings in memory if DB read fails.
+        }
+      }
       state.modal = { kind: "settings" };
       renderModal();
       return;
@@ -1807,6 +1928,114 @@ function attachDelegatedEvents(): void {
       return;
     }
 
+    if (target.closest("#btn-toggle-webhook-vis")) {
+      state.webhookRevealed = !state.webhookRevealed;
+      const whInput = document.getElementById("settings-discord-webhook") as HTMLInputElement | null;
+      const toggleBtn = document.getElementById("btn-toggle-webhook-vis");
+      if (whInput) {
+        whInput.type = state.webhookRevealed ? "text" : "password";
+      }
+      if (toggleBtn) {
+        toggleBtn.textContent = state.webhookRevealed ? "Hide" : "Show";
+        toggleBtn.setAttribute("aria-pressed", state.webhookRevealed ? "true" : "false");
+      }
+      return;
+    }
+
+    if (target.closest("#btn-export-sync-json")) {
+      if (state.backupBusy !== "none") return;
+      syncOpenSettingsDraftToState();
+      state.backupBusy = "export";
+      state.backupError = null;
+      renderModal();
+      try {
+        const res = await exportSyncJson(state.games);
+        if (res) {
+          state.backupSettings.lastSyncStatus = `${res.statusText} (${res.path})`;
+          pushToast(res.statusText);
+        }
+      } catch (err) {
+        state.backupError = String(err);
+      } finally {
+        state.backupBusy = "none";
+        renderModal();
+      }
+      return;
+    }
+
+    if (target.closest("#btn-import-sync-json")) {
+      if (state.backupBusy !== "none") return;
+      syncOpenSettingsDraftToState();
+      state.backupBusy = "import";
+      state.backupError = null;
+      renderModal();
+      try {
+        const res = await importSyncJson();
+        if (res) {
+          state.games = res.games;
+          state.catalogOrigin = "sqlite";
+          state.backupSettings.lastSyncStatus = res.summary.statusText;
+          pushToast(res.summary.statusText);
+          state.backupBusy = "none";
+          updateWorkspaceRegions();
+          void hydrateCovers();
+          return;
+        }
+      } catch (err) {
+        state.backupError = String(err);
+      } finally {
+        state.backupBusy = "none";
+        renderModal();
+      }
+      return;
+    }
+
+    if (target.closest("#btn-save-backup-settings")) {
+      if (state.backupBusy !== "none") return;
+      syncOpenSettingsDraftToState();
+      state.backupBusy = "save";
+      state.backupError = null;
+      renderModal();
+      try {
+        const saved = await saveBackupSettings(
+          state.backupSettings.discordWebhookUrl,
+          state.backupSettings.autoBackupDiscord
+        );
+        state.backupSettings = saved;
+        pushToast("Saved Discord backup settings");
+      } catch (err) {
+        state.backupError = String(err);
+      } finally {
+        state.backupBusy = "none";
+        renderModal();
+      }
+      return;
+    }
+
+    if (target.closest("#btn-send-discord-backup")) {
+      if (state.backupBusy !== "none") return;
+      syncOpenSettingsDraftToState();
+      state.backupBusy = "discord";
+      state.backupError = null;
+      renderModal();
+      try {
+        const saved = await saveBackupSettings(
+          state.backupSettings.discordWebhookUrl,
+          state.backupSettings.autoBackupDiscord
+        );
+        state.backupSettings = saved;
+        const res = await sendDiscordBackup();
+        state.backupSettings.lastSyncStatus = res.statusText;
+        pushToast(res.statusText);
+      } catch (err) {
+        state.backupError = String(err);
+      } finally {
+        state.backupBusy = "none";
+        renderModal();
+      }
+      return;
+    }
+
     if (target.closest("#btn-reload-custom-css")) {
       state.customCssInfo = await loadOptionalCustomCss();
       renderModal();
@@ -1909,10 +2138,13 @@ function attachDelegatedEvents(): void {
       if (!game) return;
       game.executable = state.draftExe.trim();
       game.launchArgs = state.draftArgs.trim();
+      if (!game.installed && game.executable.length > 0) {
+        game.installed = true;
+      }
       state.draftExe = game.executable;
       state.draftArgs = game.launchArgs;
       await persistGames(state.games, state.catalogOrigin);
-      renderInspector();
+      updateWorkspaceRegions();
       pushToast(`Saved launch config for ${game.title}`);
       return;
     }
@@ -2075,7 +2307,12 @@ async function bootstrap(): Promise<void> {
 
   if (isTauriRuntime()) {
     try {
-      state.syncSettings = await getSyncSettings();
+      const [syncSettings, backupSettings] = await Promise.all([
+        getSyncSettings(),
+        getBackupSettings(),
+      ]);
+      state.syncSettings = syncSettings;
+      state.backupSettings = backupSettings;
       const res = await syncAll();
       if (res) {
         state.games = res.games;

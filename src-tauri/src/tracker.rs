@@ -195,6 +195,7 @@ fn finish_session(
                 let res = conn.execute(
                     "UPDATE games
                      SET local_playtime_min = local_playtime_min + ?1,
+                         total_sessions = COALESCE(total_sessions, 0) + 1,
                          last_played_iso = ?2
                      WHERE id = ?3",
                     params![minutes, iso, id],

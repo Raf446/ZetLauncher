@@ -1,6 +1,7 @@
 pub mod covers;
 pub mod launcher;
 pub mod scanners;
+pub mod sync;
 pub mod tracker;
 
 use rusqlite::{params, Connection};
@@ -94,7 +95,17 @@ pub struct SyncResponse {
     pub report: SyncReport,
 }
 
-fn canonical_db_platform(raw: &str) -> &'static str {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportSyncPayload {
+    pub summary: sync::ImportSyncSummary,
+    pub games: Vec<StoredGameEntry>,
+}
+
+#[derive(Default)]
+struct ExitBackupGuard(std::sync::atomic::AtomicBool);
+
+pub(crate) fn canonical_db_platform(raw: &str) -> &'static str {
     match raw.trim() {
         "epic" | "EPC" => "epic",
         "non_steam" | "EXT" | "non-steam" => "non_steam",
@@ -103,7 +114,7 @@ fn canonical_db_platform(raw: &str) -> &'static str {
 }
 
 // Synced playtime source: Steam wins whenever it reports time; AMD is only the fallback.
-fn base_playtime_minutes(platform: &str, steam_min: i64, amd_min: i64) -> i64 {
+pub(crate) fn base_playtime_minutes(platform: &str, steam_min: i64, amd_min: i64) -> i64 {
     if canonical_db_platform(platform) == "steam" && steam_min > 0 {
         steam_min
     } else {
@@ -112,7 +123,7 @@ fn base_playtime_minutes(platform: &str, steam_min: i64, amd_min: i64) -> i64 {
 }
 
 // Displayed playtime = synced base (Steam, else AMD) + minutes tracked locally by ZetLauncher.
-fn effective_playtime_minutes(
+pub(crate) fn effective_playtime_minutes(
     platform: &str,
     steam_min: i64,
     amd_min: i64,
@@ -206,7 +217,7 @@ pub(crate) fn open_library_db(app: &tauri::AppHandle) -> Result<Connection, Stri
     Ok(conn)
 }
 
-fn init_schema(conn: &Connection) -> Result<(), String> {
+pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS games (
             id TEXT PRIMARY KEY,
@@ -231,7 +242,8 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             steam_playtime_min INTEGER NOT NULL DEFAULT 0,
             amd_playtime_min INTEGER NOT NULL DEFAULT 0,
             local_playtime_min INTEGER NOT NULL DEFAULT 0,
-            amd_avg_fps REAL
+            amd_avg_fps REAL,
+            total_sessions INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
@@ -265,6 +277,12 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column_exists(&conn, "games", "amd_avg_fps", "REAL")?;
+    ensure_column_exists(
+        &conn,
+        "games",
+        "total_sessions",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
 
     // Normalize legacy Step 1 platform codes to 'steam' | 'epic' | 'non_steam'.
     conn.execute_batch(
@@ -1291,10 +1309,166 @@ fn set_game_cover(app: tauri::AppHandle, id: String, path: String) -> Result<Str
     Ok(dest_str)
 }
 
+#[tauri::command]
+fn get_backup_settings(app: tauri::AppHandle) -> Result<sync::BackupSettings, String> {
+    let conn = open_library_db(&app)?;
+    Ok(sync::read_backup_settings(&conn))
+}
+
+#[tauri::command]
+fn save_backup_settings(
+    app: tauri::AppHandle,
+    discord_webhook_url: String,
+    auto_backup_discord: bool,
+) -> Result<sync::BackupSettings, String> {
+    let conn = open_library_db(&app)?;
+    sync::save_backup_settings_to_conn(&conn, &discord_webhook_url, auto_backup_discord)
+}
+
+#[tauri::command]
+async fn export_sync_json(
+    app: tauri::AppHandle,
+    target_path: Option<String>,
+) -> Result<Option<sync::ExportSyncResult>, String> {
+    let chosen = if let Some(raw) = target_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        PathBuf::from(raw)
+    } else {
+        let default_dir = app
+            .path()
+            .document_dir()
+            .ok()
+            .or_else(|| app.path().download_dir().ok());
+        let picked = tauri::async_runtime::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Export ZetLauncher Metadata Backup")
+                .set_file_name(sync::DEFAULT_SYNC_FILENAME)
+                .add_filter("JSON Backup", &["json"]);
+            if let Some(dir) = default_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            dlg.save_file()
+        })
+        .await
+        .map_err(|e| format!("Failed opening save file dialog: {e}"))?;
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        path
+    };
+
+    let conn = open_library_db(&app)?;
+    let res = sync::export_backup_to_path(&conn, &chosen)?;
+    Ok(Some(res))
+}
+
+#[tauri::command]
+async fn import_sync_json(
+    app: tauri::AppHandle,
+    source_path: Option<String>,
+) -> Result<Option<ImportSyncPayload>, String> {
+    let chosen = if let Some(raw) = source_path.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        PathBuf::from(raw)
+    } else {
+        let default_dir = app
+            .path()
+            .document_dir()
+            .ok()
+            .or_else(|| app.path().download_dir().ok());
+        let picked = tauri::async_runtime::spawn_blocking(move || {
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Import ZetLauncher Metadata Backup")
+                .add_filter("JSON Backup", &["json"]);
+            if let Some(dir) = default_dir {
+                dlg = dlg.set_directory(dir);
+            }
+            dlg.pick_file()
+        })
+        .await
+        .map_err(|e| format!("Failed opening file picker dialog: {e}"))?;
+        let Some(path) = picked else {
+            return Ok(None);
+        };
+        path
+    };
+
+    let mut conn = open_library_db(&app)?;
+    let summary = sync::import_backup_from_path(&mut conn, &chosen)?;
+    let games = query_all_games(&conn)?;
+    Ok(Some(ImportSyncPayload { summary, games }))
+}
+
+#[tauri::command]
+async fn send_discord_backup(app: tauri::AppHandle) -> Result<sync::DiscordBackupResult, String> {
+    let (webhook_url, doc) = {
+        let conn = open_library_db(&app)?;
+        let settings = sync::read_backup_settings(&conn);
+        let doc = sync::build_backup_document(&conn)?;
+        (settings.discord_webhook_url, doc)
+    };
+
+    let res = sync::upload_backup_to_discord(
+        &webhook_url,
+        &doc,
+        std::time::Duration::from_secs(10),
+    )
+    .await?;
+
+    if let Ok(conn) = open_library_db(&app) {
+        let _ = sync::set_last_sync_status(&conn, &res.status_text);
+    }
+    Ok(res)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(tracker::TrackerState::default())
+        .manage(ExitBackupGuard::default())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let guard = app.state::<ExitBackupGuard>();
+                if guard.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return;
+                }
+
+                let maybe_job = open_library_db(app).ok().and_then(|conn| {
+                    let settings = sync::read_backup_settings(&conn);
+                    if !settings.auto_backup_discord {
+                        return None;
+                    }
+                    let valid_url =
+                        sync::validate_discord_webhook_url(&settings.discord_webhook_url).ok()?;
+                    let doc = sync::build_backup_document(&conn).ok()?;
+                    Some((valid_url, doc))
+                });
+
+                if let Some((valid_url, doc)) = maybe_job {
+                    api.prevent_close();
+                    let win = window.clone();
+                    let app_handle = app.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let attempt = tokio::time::timeout(
+                            std::time::Duration::from_secs(4),
+                            sync::upload_backup_to_discord(
+                                &valid_url,
+                                &doc,
+                                std::time::Duration::from_secs(4),
+                            ),
+                        )
+                        .await;
+                        if let Ok(Ok(res)) = attempt {
+                            if let Ok(conn) = open_library_db(&app_handle) {
+                                let _ = sync::set_last_sync_status(&conn, &res.status_text);
+                            }
+                        }
+                        if win.close().is_err() {
+                            let _ = win.destroy();
+                        }
+                    });
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             load_custom_css,
             create_starter_custom_css,
@@ -1313,7 +1487,12 @@ pub fn run() {
             sync_amd,
             sync_all,
             get_sync_settings,
-            save_sync_settings
+            save_sync_settings,
+            get_backup_settings,
+            save_backup_settings,
+            export_sync_json,
+            import_sync_json,
+            send_discord_backup
         ])
         .run(tauri::generate_context!())
         .expect("error while running ZetLauncher");

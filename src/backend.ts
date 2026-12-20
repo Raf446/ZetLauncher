@@ -2,9 +2,13 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import type {
+  BackupSettings,
   CoverMotif,
   CustomCssInfo,
+  DiscordBackupResult,
+  ExportSyncResult,
   GameEntry,
+  ImportSyncSummary,
   PlatformCode,
   SyncReport,
   SyncResponse,
@@ -185,6 +189,126 @@ export async function getSyncSettings(): Promise<SyncSettings> {
 export async function saveSyncSettings(settings: SyncSettings): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("save_sync_settings", { settings });
+}
+
+const LOCAL_BACKUP_SETTINGS_KEY = "zetlauncher.backupSettings.v1";
+
+export async function getBackupSettings(): Promise<BackupSettings> {
+  if (!isTauriRuntime()) {
+    try {
+      const raw = localStorage.getItem(LOCAL_BACKUP_SETTINGS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<BackupSettings>;
+        return {
+          discordWebhookUrl: parsed.discordWebhookUrl ?? "",
+          autoBackupDiscord: Boolean(parsed.autoBackupDiscord),
+          lastSyncStatus: parsed.lastSyncStatus ?? "",
+        };
+      }
+    } catch {
+      // Ignore malformed preview storage.
+    }
+    return { discordWebhookUrl: "", autoBackupDiscord: false, lastSyncStatus: "" };
+  }
+  return invoke<BackupSettings>("get_backup_settings");
+}
+
+export async function saveBackupSettings(
+  discordWebhookUrl: string,
+  autoBackupDiscord: boolean
+): Promise<BackupSettings> {
+  const cleanUrl = discordWebhookUrl.trim();
+  if (!isTauriRuntime()) {
+    if (
+      cleanUrl &&
+      !cleanUrl.startsWith("https://discord.com/api/webhooks/") &&
+      !cleanUrl.startsWith("https://discordapp.com/api/webhooks/")
+    ) {
+      throw new Error(
+        "Invalid Discord webhook URL. Only https://discord.com/api/webhooks/... or https://discordapp.com/api/webhooks/... URLs are accepted."
+      );
+    }
+    if (!cleanUrl && autoBackupDiscord) {
+      throw new Error("Enter a valid Discord webhook URL before enabling auto-backup on exit.");
+    }
+    const prev = await getBackupSettings();
+    const next: BackupSettings = {
+      discordWebhookUrl: cleanUrl,
+      autoBackupDiscord,
+      lastSyncStatus: prev.lastSyncStatus,
+    };
+    localStorage.setItem(LOCAL_BACKUP_SETTINGS_KEY, JSON.stringify(next));
+    return next;
+  }
+  return invoke<BackupSettings>("save_backup_settings", {
+    discordWebhookUrl: cleanUrl,
+    autoBackupDiscord,
+  });
+}
+
+export async function exportSyncJson(demoGames?: GameEntry[]): Promise<ExportSyncResult | null> {
+  if (isTauriRuntime()) {
+    return invoke<ExportSyncResult | null>("export_sync_json", { targetPath: null });
+  }
+  const list = (demoGames ?? []).filter((g) => !g.blacklisted);
+  const nowIso = new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const payload = {
+    version: 1,
+    app: "ZetLauncher",
+    updated_at: nowIso,
+    games: list.map((g) => ({
+      title: g.title,
+      platform: g.platform === "EPC" ? "epic" : g.platform === "EXT" ? "non_steam" : "steam",
+      ...(g.platform === "STM" && g.id.startsWith("stm-")
+        ? { steam_app_id: g.id.slice(4) }
+        : {}),
+      playtime_mins: Math.round(effectivePlaytimeHours(g) * 60),
+      avg_fps: g.avgFps,
+      total_sessions: 0,
+      last_played: g.lastPlayedIso,
+      is_favorite: g.favorite,
+      is_hidden: g.hidden,
+    })),
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "zetlauncher-sync.json";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  const human = `${nowIso.slice(0, 10)} ${nowIso.slice(11, 16)} UTC`;
+  const statusText = `Exported ${list.length} ${list.length === 1 ? "game" : "games"} · ${human}`;
+  return {
+    path: "zetlauncher-sync.json",
+    gamesCount: list.length,
+    timestamp: nowIso,
+    statusText,
+  };
+}
+
+export async function importSyncJson(): Promise<{
+  summary: ImportSyncSummary;
+  games: GameEntry[];
+} | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Import Sync JSON requires the ZetLauncher Tauri desktop runtime.");
+  }
+  const res = await invoke<{
+    summary: ImportSyncSummary;
+    games: RawStoredGame[];
+  } | null>("import_sync_json", { sourcePath: null });
+  if (!res) return null;
+  return {
+    summary: res.summary,
+    games: res.games.map(mapStoredGame),
+  };
+}
+
+export async function sendDiscordBackup(): Promise<DiscordBackupResult> {
+  if (!isTauriRuntime()) {
+    throw new Error("Discord webhook upload requires the ZetLauncher Tauri desktop runtime.");
+  }
+  return invoke<DiscordBackupResult>("send_discord_backup");
 }
 
 export function applyCustomCssToDom(cssText: string, sourceLabel?: string): void {

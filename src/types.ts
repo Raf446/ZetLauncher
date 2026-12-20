@@ -53,6 +53,34 @@ export interface SyncSettings {
   steamgriddbApiKey?: string;
 }
 
+export interface BackupSettings {
+  discordWebhookUrl: string;
+  autoBackupDiscord: boolean;
+  lastSyncStatus: string;
+}
+
+export interface ExportSyncResult {
+  path: string;
+  gamesCount: number;
+  timestamp: string;
+  statusText: string;
+}
+
+export interface ImportSyncSummary {
+  path: string;
+  importedTotal: number;
+  mergedCount: number;
+  addedCount: number;
+  timestamp: string;
+  statusText: string;
+}
+
+export interface DiscordBackupResult {
+  gamesCount: number;
+  timestamp: string;
+  statusText: string;
+}
+
 export interface SyncReport {
   steamOk: boolean;
   steamCount: number;

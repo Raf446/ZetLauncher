@@ -1327,7 +1327,7 @@ textarea {
 
 .modal-card {
   width: 100%;
-  max-width: 480px;
+  max-width: 520px;
   max-height: calc(100dvh - 32px);
   overflow-y: auto;
   background-color: var(--bg-panel);
@@ -1380,6 +1380,80 @@ textarea {
   gap: 8px;
   padding-top: 6px;
   border-top: var(--border-subtle);
+}
+
+/* Backup & Sync Settings Section */
+.settings-section-title {
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.settings-helper {
+  margin: 0;
+  font-size: 0.77rem;
+  line-height: 1.42;
+  color: var(--text-secondary);
+}
+
+.input-reveal-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.input-reveal-row .field-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-interactive);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+  user-select: none;
+}
+
+.toggle-row:hover {
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.toggle-row-text {
+  font-size: 0.81rem;
+  color: var(--text-primary);
+}
+
+.toggle-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--btn-active-bg);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.backup-status-line {
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background-color: var(--bg-inset);
+  border: var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+.backup-status-error {
+  background-color: var(--status-error-bg);
+  border-color: var(--status-error);
+  color: var(--text-primary);
 }
 
 .toast-region {
