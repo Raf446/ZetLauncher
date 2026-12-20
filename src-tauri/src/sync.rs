@@ -683,7 +683,7 @@ pub fn parse_and_validate_backup_json(raw: &str) -> Result<SyncBackupDocument, S
         .ok_or_else(|| "Invalid backup file: missing integer 'version' field.".to_string())?;
     if version != u64::from(SYNC_SCHEMA_VERSION) {
         return Err(format!(
-            "Unsupported backup schema version ({version}). ZetLauncher v0.1 supports version {SYNC_SCHEMA_VERSION}."
+            "Unsupported backup schema version ({version}). ZetLauncher supports version {SYNC_SCHEMA_VERSION}."
         ));
     }
 
@@ -1252,8 +1252,9 @@ pub async fn upload_backup_to_discord(
         .part("files[0]", file_part);
 
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
         .timeout(timeout)
-        .user_agent("ZetLauncher/0.1")
+        .user_agent("ZetLauncher/1.0")
         .build()
         .map_err(|_| "Failed initializing HTTP client for Discord backup.".to_string())?;
 

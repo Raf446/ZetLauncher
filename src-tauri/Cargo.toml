@@ -1,6 +1,6 @@
 [package]
 name = "zetlauncher"
-version = "0.1.0"
+version = "1.0.0"
 description = "ZetLauncher desktop game library launcher"
 authors = ["ZetLauncher"]
 edition = "2021"
@@ -21,3 +21,10 @@ reqwest = { version = "0.13", features = ["json", "multipart"] }
 rfd = "0.15"
 sysinfo = "0.40.5"
 tokio = { version = "1.54.2", features = ["time"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

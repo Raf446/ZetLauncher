@@ -50,6 +50,10 @@ pub struct StoredGameEntry {
     pub cover_palette: [String; 3],
     pub cover_motif: String,
     pub custom_cover_url: Option<String>,
+    #[serde(default)]
+    pub hero_path: Option<String>,
+    #[serde(default)]
+    pub hero_paths: Vec<String>,
     pub merged_platforms: Option<Vec<String>>,
     #[serde(default)]
     pub steam_playtime_min: i64,
@@ -237,6 +241,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
             cover_palette_json TEXT NOT NULL,
             cover_motif TEXT NOT NULL,
             custom_cover_url TEXT,
+            hero_path TEXT,
             merged_platforms_json TEXT,
             steam_app_id TEXT,
             steam_playtime_min INTEGER NOT NULL DEFAULT 0,
@@ -277,6 +282,7 @@ pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
         "INTEGER NOT NULL DEFAULT 0",
     )?;
     ensure_column_exists(&conn, "games", "amd_avg_fps", "REAL")?;
+    ensure_column_exists(&conn, "games", "hero_path", "TEXT")?;
     ensure_column_exists(
         &conn,
         "games",
@@ -728,14 +734,21 @@ fn cleanup_stale_amd_rows(conn: &Connection) -> Result<usize, String> {
     Ok(removed)
 }
 
-fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
+fn app_covers_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("covers"))
+}
+
+fn query_all_games(
+    conn: &Connection,
+    covers_dir: Option<&Path>,
+) -> Result<Vec<StoredGameEntry>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT
                 id, title, platform, source_label, playtime_hours, avg_fps, last_played_iso,
                 installed, favorite, hidden, blacklisted, executable, launch_args, install_dir,
                 cover_palette_json, cover_motif, custom_cover_url, merged_platforms_json,
-                steam_playtime_min, amd_playtime_min, local_playtime_min, amd_avg_fps
+                steam_playtime_min, amd_playtime_min, local_playtime_min, amd_avg_fps, hero_path
              FROM games",
         )
         .map_err(|e| format!("Failed preparing SQLite query: {e}"))?;
@@ -749,6 +762,9 @@ fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
             let palette_str: String = row.get(14)?;
             let palette: [String; 3] = serde_json::from_str(&palette_str)
                 .unwrap_or_else(|_| ["#161b20".into(), "#24303c".into(), "#6c8ea8".into()]);
+            let raw_custom_cover: Option<String> = row.get(16)?;
+            let custom_cover_url = raw_custom_cover
+                .filter(|c| covers::is_valid_existing_custom_cover(c));
             let merged_str: Option<String> = row.get(17)?;
             let merged: Option<Vec<String>> =
                 merged_str.and_then(|s| serde_json::from_str(&s).ok());
@@ -756,6 +772,25 @@ fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
             let amd_min: i64 = row.get(19)?;
             let local_min: i64 = row.get(20)?;
             let amd_fps: Option<f64> = row.get(21)?;
+            let raw_hero_path: Option<String> = row.get(22)?;
+            let id: String = row.get(0)?;
+            let mut hero_paths: Vec<String> = covers_dir
+                .map(|dir| {
+                    covers::find_cached_heroes(dir, &id)
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(db_hero) = raw_hero_path
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty() && Path::new(p).is_file())
+            {
+                if !hero_paths.contains(&db_hero) {
+                    hero_paths.insert(0, db_hero);
+                }
+            }
+            let hero_path = hero_paths.first().cloned();
 
             let eff_min = effective_playtime_minutes(&platform, steam_min, amd_min, local_min);
             let playtime_hours = if eff_min > 0 || (steam_min == 0 && amd_min == 0 && local_min == 0 && raw_hours <= 0.0) {
@@ -765,7 +800,7 @@ fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
             };
 
             Ok(StoredGameEntry {
-                id: row.get(0)?,
+                id,
                 title: row.get(1)?,
                 platform,
                 source_label: row.get(3)?,
@@ -781,7 +816,9 @@ fn query_all_games(conn: &Connection) -> Result<Vec<StoredGameEntry>, String> {
                 install_dir: row.get(13)?,
                 cover_palette: palette,
                 cover_motif: row.get(15)?,
-                custom_cover_url: row.get(16)?,
+                custom_cover_url,
+                hero_path,
+                hero_paths,
                 merged_platforms: merged,
                 steam_playtime_min: steam_min,
                 amd_playtime_min: amd_min,
@@ -838,7 +875,7 @@ async fn sync_steam(app: tauri::AppHandle) -> Result<SyncResponse, String> {
 
     let conn = open_library_db(&app)?;
     let updated = apply_steam_outcome(&conn, &steam_out)?;
-    let games = query_all_games(&conn)?;
+    let games = query_all_games(&conn, app_covers_dir(&app).as_deref())?;
     let (stm_count, epc_count) = compute_platform_counts(&games);
     let hm = current_hm_utc_or_local();
 
@@ -866,7 +903,7 @@ fn sync_epic(app: tauri::AppHandle) -> Result<SyncResponse, String> {
     let epic_out = scan_epic();
     let conn = open_library_db(&app)?;
     apply_epic_outcome(&conn, &epic_out)?;
-    let games = query_all_games(&conn)?;
+    let games = query_all_games(&conn, app_covers_dir(&app).as_deref())?;
     let (stm_count, epc_count) = compute_platform_counts(&games);
     let hm = current_hm_utc_or_local();
 
@@ -900,7 +937,7 @@ fn sync_amd(app: tauri::AppHandle) -> Result<SyncResponse, String> {
     } else {
         (0, 0, 0)
     };
-    let games = query_all_games(&conn)?;
+    let games = query_all_games(&conn, app_covers_dir(&app).as_deref())?;
     let (stm_count, epc_count) = compute_platform_counts(&games);
     let hm = current_hm_utc_or_local();
     let amd_label = if amd_out.source_found {
@@ -958,7 +995,7 @@ async fn sync_all(app: tauri::AppHandle) -> Result<SyncResponse, String> {
     warnings.extend(epic_out.warnings);
     warnings.extend(amd_out.warnings);
 
-    let games = query_all_games(&conn)?;
+    let games = query_all_games(&conn, app_covers_dir(&app).as_deref())?;
     let (stm_count, epc_count) = compute_platform_counts(&games);
     let hm = current_hm_utc_or_local();
     let amd_label = if amd_out.source_found {
@@ -1091,8 +1128,8 @@ fn save_library_db(app: tauri::AppHandle, games: Vec<StoredGameEntry>) -> Result
                 id, title, platform, source_label, playtime_hours, avg_fps, last_played_iso,
                 installed, favorite, hidden, blacklisted, executable, launch_args, install_dir,
                 cover_palette_json, cover_motif, custom_cover_url, merged_platforms_json,
-                steam_playtime_min, amd_playtime_min, local_playtime_min, amd_avg_fps
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
+                steam_playtime_min, amd_playtime_min, local_playtime_min, amd_avg_fps, hero_path
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
             ON CONFLICT(id) DO UPDATE SET
                 title = excluded.title,
                 platform = excluded.platform,
@@ -1111,7 +1148,8 @@ fn save_library_db(app: tauri::AppHandle, games: Vec<StoredGameEntry>) -> Result
                 cover_motif = excluded.cover_motif,
                 custom_cover_url = excluded.custom_cover_url,
                 merged_platforms_json = excluded.merged_platforms_json,
-                local_playtime_min = excluded.local_playtime_min",
+                local_playtime_min = excluded.local_playtime_min,
+                hero_path = COALESCE(excluded.hero_path, games.hero_path)",
             params![
                 g.id,
                 g.title,
@@ -1135,6 +1173,7 @@ fn save_library_db(app: tauri::AppHandle, games: Vec<StoredGameEntry>) -> Result
                 g.amd_playtime_min,
                 local_min,
                 g.amd_avg_fps,
+                g.hero_path,
             ],
         )
         .map_err(|e| format!("Failed saving game {}: {e}", g.id))?;
@@ -1283,14 +1322,80 @@ async fn ensure_game_cover(app: tauri::AppHandle, id: String) -> Result<Option<S
             .map_err(|e| format!("Game {id} not found: {e}"))?;
         (custom, app_id, title, read_sync_settings_from_conn(&conn).steamgriddb_api_key)
     };
-    if custom.as_deref().is_some_and(|c| !c.trim().is_empty()) {
-        return Ok(None);
+    if let Some(ref c) = custom {
+        if covers::is_valid_existing_custom_cover(c) {
+            return Ok(None);
+        }
+        if !c.trim().is_empty() {
+            if let Ok(conn) = open_library_db(&app) {
+                let _ = conn.execute(
+                    "UPDATE games SET custom_cover_url = NULL WHERE id = ?1",
+                    params![id],
+                );
+            }
+        }
     }
     let app_id = app_id
         .filter(|a| !a.is_empty())
         .or_else(|| id.strip_prefix("stm-").map(str::to_string));
     let path = covers::ensure_cover(&data_dir, &id, app_id.as_deref(), &title, &sgdb_key).await?;
     Ok(path.map(|p| p.to_string_lossy().to_string()))
+}
+
+/// Ensures up to 4 dedicated static widescreen hero backdrops (`hero_<game_id>_0..3.<ext>`)
+/// are cached for Console Mode, persists primary `hero_path` to SQLite, and returns all valid `hero_paths`.
+#[tauri::command]
+async fn fetch_hero_backdrop(app: tauri::AppHandle, id: String) -> Result<Vec<String>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    let (app_id, title, sgdb_key) = {
+        let conn = open_library_db(&app)?;
+        let (app_id, title) = conn
+            .query_row(
+                "SELECT steam_app_id, title FROM games WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .map_err(|e| format!("Game {id} not found: {e}"))?;
+        (
+            app_id,
+            title,
+            read_sync_settings_from_conn(&conn).steamgriddb_api_key,
+        )
+    };
+
+    let app_id = app_id
+        .filter(|a| !a.is_empty())
+        .or_else(|| id.strip_prefix("stm-").map(str::to_string));
+
+    let Ok(paths) =
+        covers::ensure_hero_backdrops(&data_dir, &id, app_id.as_deref(), &title, &sgdb_key).await
+    else {
+        return Ok(Vec::new());
+    };
+
+    let path_strings: Vec<String> = paths
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+
+    if let Ok(conn) = open_library_db(&app) {
+        if let Some(first) = path_strings.first() {
+            let _ = conn.execute(
+                "UPDATE games SET hero_path = ?1 WHERE id = ?2",
+                params![first, id],
+            );
+        } else {
+            let _ = conn.execute(
+                "UPDATE games SET hero_path = NULL WHERE id = ?1 AND hero_path IS NOT NULL",
+                params![id],
+            );
+        }
+    }
+
+    Ok(path_strings)
 }
 #[tauri::command]
 fn set_game_cover(app: tauri::AppHandle, id: String, path: String) -> Result<String, String> {
@@ -1307,6 +1412,62 @@ fn set_game_cover(app: tauri::AppHandle, id: String, path: String) -> Result<Str
     )
     .map_err(|e| format!("Failed saving cover for {id}: {e}"))?;
     Ok(dest_str)
+}
+
+#[tauri::command]
+async fn pick_custom_cover(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let default_dir = app
+        .path()
+        .picture_dir()
+        .ok()
+        .or_else(|| app.path().download_dir().ok());
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Choose Custom Cover Image")
+            .add_filter("Cover Images", &["png", "jpg", "jpeg", "webp"]);
+        if let Some(dir) = default_dir {
+            dlg = dlg.set_directory(dir);
+        }
+        dlg.pick_file()
+    })
+    .await
+    .map_err(|e| format!("Failed opening image picker dialog: {e}"))?;
+
+    let Some(chosen_path) = picked else {
+        return Ok(None);
+    };
+
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    let dest = covers::set_custom_cover(&data_dir, &id, &chosen_path.to_string_lossy())?;
+    let dest_str = dest.to_string_lossy().to_string();
+    let conn = open_library_db(&app)?;
+    conn.execute(
+        "UPDATE games SET custom_cover_url = ?1 WHERE id = ?2",
+        params![dest_str, id],
+    )
+    .map_err(|e| format!("Failed saving custom cover for {id}: {e}"))?;
+    Ok(Some(dest_str))
+}
+
+#[tauri::command]
+async fn reset_custom_cover(app: tauri::AppHandle, id: String) -> Result<Option<String>, String> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|e| format!("Failed to resolve app data directory: {e}"))?;
+    covers::remove_custom_cover_files(&data_dir, &id)?;
+    {
+        let conn = open_library_db(&app)?;
+        conn.execute(
+            "UPDATE games SET custom_cover_url = NULL WHERE id = ?1",
+            params![id],
+        )
+        .map_err(|e| format!("Failed clearing custom cover for {id}: {e}"))?;
+    }
+    ensure_game_cover(app, id).await
 }
 
 #[tauri::command]
@@ -1393,7 +1554,7 @@ async fn import_sync_json(
 
     let mut conn = open_library_db(&app)?;
     let summary = sync::import_backup_from_path(&mut conn, &chosen)?;
-    let games = query_all_games(&conn)?;
+    let games = query_all_games(&conn, app_covers_dir(&app).as_deref())?;
     Ok(Some(ImportSyncPayload { summary, games }))
 }
 
@@ -1478,7 +1639,10 @@ pub fn run() {
             get_running_game,
             open_game_dir,
             ensure_game_cover,
+            fetch_hero_backdrop,
             set_game_cover,
+            pick_custom_cover,
+            reset_custom_cover,
             load_library_db,
             sync_library_db,
             save_library_db,
@@ -1537,7 +1701,7 @@ mod verify_real_data {
         let (m, i, b) = apply_amd_outcome(&conn, &amd).unwrap();
         println!("AMD matched={m} inserted={i} blacklisted={b}");
 
-        let games = query_all_games(&conn).unwrap();
+        let games = query_all_games(&conn, None).unwrap();
         println!("\n{:<44}| {:<9}| {:<5}| {:>9}| {:>7}| {:>9}| {:>10}| {}", "title", "platform", "inst", "steam_min", "amd_min", "displayed", "amd_fps", "flags");
         for g in &games {
             println!(

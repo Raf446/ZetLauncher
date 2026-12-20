@@ -390,6 +390,7 @@ async fn fetch_steam_web_api_playtime(
     }
 
     let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(4))
         .timeout(Duration::from_secs(8))
         .build()
         .map_err(|e| format!("Failed building HTTP client: {e}"))?;
@@ -407,8 +408,12 @@ async fn fetch_steam_web_api_playtime(
     .map_err(|_| "Failed building Steam Web API URL.".to_string())?;
 
     let resp = client.get(url).send().await.map_err(|e| {
-        let sanitized = e.to_string().replace(key, "[REDACTED]");
-        format!("Steam Web API request failed: {sanitized}")
+        if e.is_timeout() || e.is_connect() {
+            "Steam Web API unreachable (offline or timed out); using local Steam playtime.".to_string()
+        } else {
+            let sanitized = e.without_url().to_string().replace(key, "[REDACTED]");
+            format!("Steam Web API request failed: {sanitized}")
+        }
     })?;
 
     if !resp.status().is_success() {

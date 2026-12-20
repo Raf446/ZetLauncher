@@ -37,8 +37,14 @@ export interface GameEntry {
   coverPalette: [string, string, string];
   coverMotif: CoverMotif;
   customCoverUrl?: string;
+  /** Primary local cached widescreen hero backdrop path for Console Mode. */
+  heroPath?: string;
+  /** All valid cached widescreen hero backdrop paths (`hero_<game_id>_0..3.<ext>`) on disk. */
+  heroPaths?: string[];
   /** Local cached Steam poster path (not persisted to the DB). */
   cachedCoverPath?: string;
+  /** Runtime cache-buster appended when a local cover is changed/reset. */
+  coverCacheBust?: number;
   mergedPlatforms?: PlatformCode[];
   steamPlaytimeMin?: number;
   amdPlaytimeMin?: number;

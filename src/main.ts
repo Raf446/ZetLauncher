@@ -4,6 +4,7 @@
   effectivePlaytimeHours,
   ensureGameCover,
   exportSyncJson,
+  fetchHeroBackdrop,
   getBackupSettings,
   getRunningGame,
   getSyncSettings,
@@ -18,9 +19,12 @@
   loadOptionalCustomCss,
   minimizeAppWindow,
   openFolderTarget,
+  pickCustomCover,
+  resetCustomCover,
   saveDesktopLibraryToSqlite,
   saveLocalCustomCss,
   saveSyncSettings,
+  setAppFullscreen,
   syncAll,
   syncAmd,
   syncEpic,
@@ -30,10 +34,12 @@
 import {
   getCoverUrl,
   getFallbackCoverUrl,
+  getHeroBackdropUrls,
   installCoverImageHandlers,
   isLandscapeCoverUrl,
 } from "./covers";
 import { INITIAL_GAMES } from "./data";
+import { installGamepadController, type GamepadDirection } from "./gamepad";
 import { icons } from "./icons";
 import type {
   BackupSettings,
@@ -52,6 +58,20 @@ import type {
 const BROWSER_DEMO_STORAGE_KEY = "zetlauncher.browserDemo.v1";
 
 type CatalogOrigin = "demo" | "sqlite" | "empty";
+type ToastTone = "info" | "error";
+
+interface ToastItem {
+  id: number;
+  text: string;
+  tone: ToastTone;
+  leaving?: boolean;
+}
+
+interface ContextMenuState {
+  gameId: string;
+  x: number;
+  y: number;
+}
 
 interface AppState {
   games: GameEntry[];
@@ -64,6 +84,7 @@ interface AppState {
   selectedGameId: string | null;
   runningGameId: string | null;
   isSyncing: boolean;
+  coverProgress: { done: number; total: number } | null;
   syncError: string | null;
   amdSyncLabel: string;
   lastSyncReport: SyncReport | null;
@@ -73,6 +94,10 @@ interface AppState {
   backupError: string | null;
   webhookRevealed: boolean;
   moreMenuOpen: boolean;
+  contextMenu: ContextMenuState | null;
+  consoleMode: boolean;
+  controllerConnected: boolean;
+  controllerName: string;
   sidebarDrawerOpen: boolean;
   inspectorDrawerOpen: boolean;
   draftExe: string;
@@ -80,8 +105,17 @@ interface AppState {
   draftGameId: string | null;
   modal: ModalState;
   customCssInfo: CustomCssInfo;
-  toasts: Array<{ id: number; text: string }>;
+  toasts: ToastItem[];
 }
+
+const CONSOLE_FILTERS: Array<{ key: FilterKey; label: string }> = [
+  { key: "installed", label: "Installed" },
+  { key: "favorites", label: "Favorites" },
+  { key: "all", label: "All Games" },
+  { key: "steam", label: "Steam" },
+  { key: "epic", label: "Epic" },
+  { key: "non-steam", label: "Non-Steam" },
+];
 
 const FILTER_GROUPS: Array<{
   heading: string;
@@ -351,6 +385,7 @@ const state: AppState = {
   selectedGameId: initialData.games[0]?.id ?? null,
   runningGameId: null,
   isSyncing: isTauriRuntime(),
+  coverProgress: null,
   syncError: null,
   amdSyncLabel: isTauriRuntime() ? "not synced" : "synced 2m ago",
   lastSyncReport: null,
@@ -369,6 +404,10 @@ const state: AppState = {
   backupError: null,
   webhookRevealed: false,
   moreMenuOpen: false,
+  contextMenu: null,
+  consoleMode: false,
+  controllerConnected: false,
+  controllerName: "",
   sidebarDrawerOpen: false,
   inspectorDrawerOpen: false,
   draftExe: initialData.games[0]?.executable ?? "",
@@ -385,18 +424,47 @@ const state: AppState = {
 };
 
 let toastCounter = 1;
+let lastRenderedInspectorGameId: string | null = null;
+let lastRenderedConsoleGameId: string | null = null;
+let activeConsoleBgSlot: "a" | "b" = "a";
+let currentConsoleBgUrl = "";
+let currentConsoleRibbonSig = "";
+let consoleLaunchPulseUntil = 0;
 
-function pushToast(text: string): void {
+function pushToast(text: string, tone: ToastTone = "info"): void {
   const id = toastCounter++;
-  state.toasts.push({ id, text });
+  state.toasts.push({ id, text, tone });
+  if (state.toasts.length > 4) {
+    state.toasts = state.toasts.slice(-4);
+  }
   renderToastRegion();
+
+  window.setTimeout(() => {
+    const item = state.toasts.find((t) => t.id === id);
+    if (item) {
+      item.leaving = true;
+      renderToastRegion();
+    }
+  }, 2330);
+
   window.setTimeout(() => {
     state.toasts = state.toasts.filter((t) => t.id !== id);
     renderToastRegion();
-  }, 3200);
+  }, 2500);
+}
+
+function getConsoleVisibleGames(): GameEntry[] {
+  const dupeIds = getDuplicateIds(state.games);
+  const filtered = state.games.filter((game) =>
+    matchesFilter(game, state.activeFilter, dupeIds)
+  );
+  return sortGames(filtered, state.sortKey, state.sortDir);
 }
 
 function getVisibleGames(): GameEntry[] {
+  if (state.consoleMode) {
+    return getConsoleVisibleGames();
+  }
   const dupeIds = getDuplicateIds(state.games);
   const q = state.searchQuery.trim().toLowerCase();
   const filtered = state.games.filter((game) => {
@@ -495,6 +563,16 @@ function buildShellMarkup(): string {
       </div>
 
       <div class="topbar-right">
+        <button
+          type="button"
+          class="btn console-mode-trigger"
+          id="btn-console-mode"
+          aria-label="Enter fullscreen Console Mode (F11)"
+          title="Console Mode (F11)"
+        >
+          ${icons.gamepad}
+          <span>Console</span>
+        </button>
         <button type="button" class="btn btn-icon mobile-drawer-btn mobile-inspector-btn" id="btn-toggle-inspector" aria-label="Toggle game inspector">
           ${icons.inspector}
         </button>
@@ -520,7 +598,28 @@ function buildShellMarkup(): string {
     </div>
 
     <footer class="status-strip" id="status-strip" role="status" aria-live="polite"></footer>
+    <div
+      class="console-overlay"
+      id="console-overlay"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Console Mode"
+      aria-hidden="true"
+    >
+      <div class="console-bg-stage">
+        <img class="console-bg-layer" id="console-bg-a" alt="" />
+        <img class="console-bg-layer" id="console-bg-b" alt="" />
+        <div class="console-bg-vignette"></div>
+      </div>
+      <header class="console-topbar" id="console-topbar"></header>
+      <section class="console-ribbon-section" id="console-ribbon-section">
+        <div class="console-ribbon" id="console-ribbon" role="listbox" aria-label="Console game ribbon"></div>
+      </section>
+      <section class="console-hero" id="console-hero"></section>
+      <footer class="console-footer" id="console-footer"></footer>
+    </div>
     <div id="modal-root"></div>
+    <div id="context-menu-root"></div>
     <div class="toast-region" id="toast-region" aria-live="polite"></div>
   `;
 }
@@ -586,6 +685,7 @@ function renderSidebar(): void {
 function renderMainPane(visibleGames: GameEntry[]): void {
   const el = document.getElementById("main-pane");
   if (!el) return;
+  const prevScrollTop = document.getElementById("pane-scroll")?.scrollTop ?? 0;
 
   const title = FILTER_TITLES[state.activeFilter];
   const countLabel = `${visibleGames.length} ${visibleGames.length === 1 ? "title" : "titles"}`;
@@ -662,6 +762,10 @@ function renderMainPane(visibleGames: GameEntry[]): void {
       ${contentHtml}
     </div>
   `;
+  if (prevScrollTop > 0) {
+    const nextScroll = document.getElementById("pane-scroll");
+    if (nextScroll) nextScroll.scrollTop = prevScrollTop;
+  }
 }
 
 function renderEmptyState(): string {
@@ -747,11 +851,15 @@ function renderPosterGrid(visibleGames: GameEntry[]): string {
         ? `<span class="poster-status-chip" title="Pinned to Favorites">${icons.pin}</span>`
         : "<span></span>";
 
+      const quickLabel = isRunning
+        ? `Stop ${game.title}`
+        : `Play ${game.title}`;
+
       return `
-        <button
-          type="button"
+        <div
           class="poster-card"
           role="option"
+          tabindex="0"
           data-game-id="${escapeHtml(game.id)}"
           aria-selected="${selected ? "true" : "false"}"
         >
@@ -762,6 +870,13 @@ function renderPosterGrid(visibleGames: GameEntry[]): string {
               ${topChip}
               ${favPin}
             </div>
+            <button
+              type="button"
+              class="poster-quick-play${isRunning ? " is-running" : ""}"
+              data-quick-play="${escapeHtml(game.id)}"
+              aria-label="${escapeHtml(quickLabel)}"
+              title="${isRunning ? "Stop" : "Play"}"
+            >${isRunning ? icons.stop : icons.play}</button>
           </div>
           <div class="poster-caption">
             <div class="poster-title-row">
@@ -772,7 +887,7 @@ function renderPosterGrid(visibleGames: GameEntry[]): string {
               <span class="poster-stats">${escapeHtml(formatCardStats(game))}</span>
             </div>
           </div>
-        </button>
+        </div>
       `;
     })
     .join("");
@@ -853,6 +968,7 @@ function renderInspector(): void {
 
   const game = state.games.find((g) => g.id === state.selectedGameId) ?? null;
   if (!game) {
+    lastRenderedInspectorGameId = null;
     el.innerHTML = `
       <div class="inspector-empty">
         Select a game from the library to view telemetry, launch arguments, and executable settings.
@@ -860,6 +976,10 @@ function renderInspector(): void {
     `;
     return;
   }
+
+  const isSwitching =
+    lastRenderedInspectorGameId !== null && lastRenderedInspectorGameId !== game.id;
+  lastRenderedInspectorGameId = game.id;
 
   const cover = getCoverUrl(game);
   const isRunning = state.runningGameId === game.id;
@@ -874,12 +994,23 @@ function renderInspector(): void {
       ? game.mergedPlatforms.map(platformName).join(" + ")
       : platformName(game.platform);
 
+  const hasCustomCover = Boolean(game.customCoverUrl?.trim());
   const moreMenuHtml = state.moreMenuOpen
     ? `
       <div class="more-menu" role="menu" aria-label="Additional game actions">
         <button type="button" class="more-menu-item" role="menuitem" data-inspector-action="toggle-favorite">
           <span>${game.favorite ? "Remove from Favorites" : "Add to Favorites"}</span>
         </button>
+        <button type="button" class="more-menu-item" role="menuitem" data-inspector-action="change-cover">
+          <span>Change Cover...</span>
+        </button>
+        ${
+          hasCustomCover
+            ? `<button type="button" class="more-menu-item" role="menuitem" data-inspector-action="reset-cover">
+                <span>Reset Custom Cover</span>
+              </button>`
+            : ""
+        }
         <button type="button" class="more-menu-item" role="menuitem" data-inspector-action="toggle-installed">
           <span>${game.installed ? "Mark as Not Installed" : "Mark as Installed"}</span>
         </button>
@@ -893,7 +1024,7 @@ function renderInspector(): void {
   const blacklistLabel = game.blacklisted ? "Restore from Blacklist" : "Add to Blacklist";
 
   el.innerHTML = `
-    <div class="inspector-banner">
+    <div class="inspector-banner${isSwitching ? " is-switching" : ""}">
       <button type="button" class="btn btn-icon inspector-mobile-close" id="btn-close-inspector" aria-label="Close game inspector">
         ${icons.close}
       </button>
@@ -913,7 +1044,7 @@ function renderInspector(): void {
       </div>
     </div>
 
-    <div class="inspector-body">
+    <div class="inspector-body${isSwitching ? " is-switching" : ""}">
       <div class="inspector-actions-bar">
         <button type="button" class="btn btn-primary btn-play" id="btn-inspector-play">
           ${playBtnIcon}
@@ -1000,9 +1131,15 @@ function renderInspector(): void {
       </form>
 
       <div class="inspector-links">
+        <button type="button" class="action-link" data-inspector-action="change-cover">Change Cover</button>
+        ${
+          hasCustomCover
+            ? `<button type="button" class="action-link" data-inspector-action="reset-cover">Reset Cover</button>`
+            : ""
+        }
         <button type="button" class="action-link" data-inspector-action="open-merge">Merge</button>
-        <button type="button" class="action-link action-link-danger" data-inspector-action="toggle-blacklist">${blacklistLabel}</button>
         <button type="button" class="action-link" data-inspector-action="edit-metadata">Edit Metadata</button>
+        <button type="button" class="action-link action-link-danger" data-inspector-action="toggle-blacklist">${blacklistLabel}</button>
       </div>
     </div>
   `;
@@ -1053,7 +1190,7 @@ function renderStatusStrip(): void {
     <div class="status-center"${warningsTitle}>
       ${centerPrefix}${steamStatus} (${stmCount}) · ${epicStatus} (${epcCount}) · ${escapeHtml(amdClause)}
     </div>
-    <div class="status-right">v0.1</div>
+    <div class="status-right">v1.0.0</div>
   `;
 }
 
@@ -1309,8 +1446,16 @@ function renderModal(): void {
               <input id="meta-dir" class="field-input mono-path" type="text" value="${escapeHtml(game.installDir)}" />
             </div>
             <div class="field-group">
-              <label class="field-label" for="meta-cover">Custom Cover URL (optional)</label>
-              <input id="meta-cover" class="field-input mono-path" type="url" placeholder="https://..." value="${escapeHtml(game.customCoverUrl ?? "")}" />
+              <label class="field-label" for="meta-cover">Custom Cover (local file or https:// URL)</label>
+              <div class="input-reveal-row">
+                <input id="meta-cover" class="field-input mono-path" type="text" placeholder="Choose a local image or paste https://..." value="${escapeHtml(game.customCoverUrl ?? "")}" />
+                <button type="button" class="btn" id="btn-pick-cover-modal">Change Cover</button>
+                ${
+                  game.customCoverUrl
+                    ? `<button type="button" class="btn" id="btn-reset-cover-modal">Reset</button>`
+                    : ""
+                }
+              </div>
             </div>
           </div>
           <div class="modal-footer">
@@ -1430,12 +1575,675 @@ function syncOpenSettingsDraftToState(): void {
   if (auto) state.backupSettings.autoBackupDiscord = auto.checked;
 }
 
+const CONSOLE_HERO_ROTATE_MS = 9000;
+const steamHeroUrlCache = new Map<string, string | null>();
+const heroPathsById = new Map<string, string[]>();
+const lastShownHeroIndexById = new Map<string, number>();
+const heroAttemptedIds = new Set<string>();
+const heroFetchInFlight = new Map<string, Promise<string[]>>();
+let activeConsoleFocusedGameId: string | null = null;
+let consoleHeroRotationTimer: number | null = null;
+let consoleHeroTimerGameId: string | null = null;
+
+function clearConsoleHeroRotationTimer(): void {
+  if (consoleHeroRotationTimer !== null) {
+    window.clearInterval(consoleHeroRotationTimer);
+    consoleHeroRotationTimer = null;
+  }
+  consoleHeroTimerGameId = null;
+}
+
+function syncCachedHeroPathsOnGame(game: GameEntry): void {
+  if (game.heroPaths && game.heroPaths.length > 0) {
+    const clean = game.heroPaths.map((p) => p.trim()).filter(Boolean);
+    if (clean.length > 0) {
+      game.heroPaths = clean;
+      game.heroPath = clean[0];
+      heroPathsById.set(game.id, [...clean]);
+      return;
+    }
+  }
+  const known = heroPathsById.get(game.id);
+  if (known && known.length > 0) {
+    game.heroPaths = [...known];
+    game.heroPath = known[0];
+    return;
+  }
+  if (game.heroPath?.trim()) {
+    const single = [game.heroPath.trim()];
+    game.heroPaths = single;
+    heroPathsById.set(game.id, single);
+  }
+}
+
+function extractSteamAppId(game: GameEntry): string | null {
+  if (game.id.startsWith("stm-")) {
+    const sub = game.id.slice(4).trim();
+    if (/^\d{1,12}$/.test(sub)) return sub;
+  }
+  const m = game.executable.match(/^steam:\/\/rungameid\/(\d{1,12})$/i);
+  return m ? m[1] : null;
+}
+
+function canFetchHeroBackdrop(game: GameEntry): boolean {
+  if (game.blacklisted) return false;
+  return (
+    Boolean(extractSteamAppId(game)) ||
+    Boolean(state.syncSettings.steamgriddbApiKey?.trim())
+  );
+}
+
+function applyConsoleBackdropUrl(
+  targetUrl: string,
+  fallbackUrl?: string,
+  preferHeroFraming = false
+): void {
+  if (!targetUrl || targetUrl === currentConsoleBgUrl) return;
+  const layerA = document.getElementById("console-bg-a") as HTMLImageElement | null;
+  const layerB = document.getElementById("console-bg-b") as HTMLImageElement | null;
+  if (!layerA || !layerB) return;
+
+  currentConsoleBgUrl = targetUrl;
+  const nextSlot: "a" | "b" = activeConsoleBgSlot === "a" ? "b" : "a";
+  activeConsoleBgSlot = nextSlot;
+
+  const incoming = nextSlot === "a" ? layerA : layerB;
+  const outgoing = nextSlot === "a" ? layerB : layerA;
+  const isSvg = targetUrl.startsWith("data:image/svg");
+
+  const activate = (): void => {
+    const nw = incoming.naturalWidth;
+    const nh = incoming.naturalHeight;
+    const isHero = preferHeroFraming || (!isSvg && nw > nh && nw >= 460);
+    const isLowRes = !isSvg && !isHero && nw > 0 && nw < 420;
+    const isPortrait = !isSvg && !isHero && !isLowRes && nh >= nw && nw < 1000;
+
+    incoming.classList.toggle("is-hero-bg", isHero);
+    incoming.classList.toggle("is-svg-bg", isSvg);
+    incoming.classList.toggle("is-lowres-bg", isLowRes);
+    incoming.classList.toggle("is-portrait-bg", isPortrait);
+    // Restart CSS keyframe animation cleanly when this slot becomes active again
+    incoming.classList.remove("is-active");
+    void incoming.offsetWidth;
+    incoming.classList.add("is-active");
+    outgoing.classList.remove("is-active");
+  };
+
+  incoming.onload = activate;
+  incoming.onerror = () => {
+    if (fallbackUrl && fallbackUrl !== targetUrl) {
+      currentConsoleBgUrl = "";
+      applyConsoleBackdropUrl(fallbackUrl, undefined, false);
+      return;
+    }
+    activate();
+  };
+  incoming.src = targetUrl;
+  if (incoming.complete && incoming.naturalWidth > 0) {
+    activate();
+  }
+}
+
+function scheduleConsoleHeroRotation(game: GameEntry): void {
+  if (!state.consoleMode || document.hidden || !document.hasFocus()) {
+    clearConsoleHeroRotationTimer();
+    return;
+  }
+  syncCachedHeroPathsOnGame(game);
+  const urls = getHeroBackdropUrls(game);
+  if (urls.length < 2) {
+    clearConsoleHeroRotationTimer();
+    return;
+  }
+  if (consoleHeroRotationTimer !== null && consoleHeroTimerGameId === game.id) {
+    return;
+  }
+
+  clearConsoleHeroRotationTimer();
+  consoleHeroTimerGameId = game.id;
+  consoleHeroRotationTimer = window.setInterval(() => {
+    if (
+      !state.consoleMode ||
+      document.hidden ||
+      !document.hasFocus() ||
+      state.selectedGameId !== game.id
+    ) {
+      clearConsoleHeroRotationTimer();
+      return;
+    }
+    const liveGame = state.games.find((g) => g.id === game.id) ?? game;
+    syncCachedHeroPathsOnGame(liveGame);
+    const liveUrls = getHeroBackdropUrls(liveGame);
+    if (liveUrls.length < 2) {
+      clearConsoleHeroRotationTimer();
+      return;
+    }
+    const prev = lastShownHeroIndexById.get(game.id) ?? 0;
+    const nextIdx = (prev + 1) % liveUrls.length;
+    lastShownHeroIndexById.set(game.id, nextIdx);
+    applyConsoleBackdropUrl(liveUrls[nextIdx], getCoverUrl(liveGame), true);
+  }, CONSOLE_HERO_ROTATE_MS);
+}
+
+function requestHeroBackdropOnce(game: GameEntry): Promise<string[]> {
+  if (!isTauriRuntime()) return Promise.resolve([]);
+  syncCachedHeroPathsOnGame(game);
+  if (game.heroPaths && game.heroPaths.length > 0) {
+    return Promise.resolve(game.heroPaths);
+  }
+  const inflight = heroFetchInFlight.get(game.id);
+  if (inflight) return inflight;
+  if (heroAttemptedIds.has(game.id) || !canFetchHeroBackdrop(game)) {
+    return Promise.resolve([]);
+  }
+
+  heroAttemptedIds.add(game.id);
+  const job = fetchHeroBackdrop(game.id)
+    .then((paths) => {
+      if (paths.length > 0) {
+        heroPathsById.set(game.id, [...paths]);
+        const live = state.games.find((g) => g.id === game.id);
+        if (live) {
+          live.heroPaths = [...paths];
+          live.heroPath = paths[0];
+        }
+        game.heroPaths = [...paths];
+        game.heroPath = paths[0];
+
+        if (state.consoleMode && state.selectedGameId === game.id) {
+          const targetGame = live ?? game;
+          const urls = getHeroBackdropUrls(targetGame);
+          if (urls.length > 0) {
+            const prev = lastShownHeroIndexById.get(game.id);
+            const idx =
+              prev !== undefined && urls.length >= 2 ? (prev + 1) % urls.length : 0;
+            lastShownHeroIndexById.set(game.id, idx);
+            applyConsoleBackdropUrl(urls[idx], getCoverUrl(targetGame), true);
+            scheduleConsoleHeroRotation(targetGame);
+          }
+        }
+      }
+      return paths;
+    })
+    .finally(() => {
+      heroFetchInFlight.delete(game.id);
+    });
+
+  heroFetchInFlight.set(game.id, job);
+  return job;
+}
+
+function updateConsoleBackdrop(game: GameEntry, fallbackCoverUrl: string): void {
+  syncCachedHeroPathsOnGame(game);
+  const isNewFocusOrReentry = activeConsoleFocusedGameId !== game.id;
+  if (isNewFocusOrReentry) {
+    activeConsoleFocusedGameId = game.id;
+    clearConsoleHeroRotationTimer();
+  }
+
+  const heroUrls = getHeroBackdropUrls(game);
+  if (heroUrls.length > 0) {
+    let idx = lastShownHeroIndexById.get(game.id);
+    if (idx === undefined) {
+      idx = 0;
+    } else if (isNewFocusOrReentry && heroUrls.length >= 2) {
+      // Advance to the next hero on focus / Console Mode re-entry so revisiting feels fresh
+      idx = (idx + 1) % heroUrls.length;
+    } else {
+      idx = idx % heroUrls.length;
+    }
+    lastShownHeroIndexById.set(game.id, idx);
+    applyConsoleBackdropUrl(heroUrls[idx], fallbackCoverUrl, true);
+    scheduleConsoleHeroRotation(game);
+    return;
+  }
+
+  clearConsoleHeroRotationTimer();
+
+  if (isTauriRuntime()) {
+    // Render cached cover immediately, then lazily fetch widescreen heroes once and crossfade when ready.
+    applyConsoleBackdropUrl(fallbackCoverUrl, undefined, false);
+    void requestHeroBackdropOnce(game);
+    return;
+  }
+
+  if (game.customCoverUrl?.trim()) {
+    applyConsoleBackdropUrl(fallbackCoverUrl, undefined, false);
+    return;
+  }
+
+  const appId = extractSteamAppId(game);
+  if (appId) {
+    if (steamHeroUrlCache.has(appId)) {
+      const cachedHero = steamHeroUrlCache.get(appId);
+      applyConsoleBackdropUrl(cachedHero ?? fallbackCoverUrl, fallbackCoverUrl, Boolean(cachedHero));
+      return;
+    }
+
+    applyConsoleBackdropUrl(fallbackCoverUrl, undefined, false);
+    const heroCandidate = `https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/${appId}/library_hero.jpg`;
+    const probe = new Image();
+    probe.onload = () => {
+      if (probe.naturalWidth >= 800 && probe.naturalWidth > probe.naturalHeight) {
+        steamHeroUrlCache.set(appId, heroCandidate);
+        if (state.consoleMode && state.selectedGameId === game.id) {
+          applyConsoleBackdropUrl(heroCandidate, fallbackCoverUrl, true);
+        }
+      } else {
+        steamHeroUrlCache.set(appId, null);
+      }
+    };
+    probe.onerror = () => {
+      steamHeroUrlCache.set(appId, null);
+    };
+    probe.src = heroCandidate;
+    return;
+  }
+
+  applyConsoleBackdropUrl(fallbackCoverUrl, undefined, false);
+}
+
+function renderConsoleOverlay(visibleGames: GameEntry[]): void {
+  const overlay = document.getElementById("console-overlay");
+  if (!overlay) return;
+  overlay.classList.toggle("is-open", state.consoleMode);
+  overlay.setAttribute("aria-hidden", state.consoleMode ? "false" : "true");
+
+  const triggerBtn = document.getElementById("btn-console-mode");
+  if (triggerBtn) {
+    triggerBtn.classList.toggle("has-pad", state.controllerConnected);
+  }
+
+  if (!state.consoleMode) {
+    clearConsoleHeroRotationTimer();
+    activeConsoleFocusedGameId = null;
+    return;
+  }
+
+  const topbar = document.getElementById("console-topbar");
+  const ribbonSection = document.getElementById("console-ribbon-section");
+  const ribbon = document.getElementById("console-ribbon");
+  const hero = document.getElementById("console-hero");
+  const footer = document.getElementById("console-footer");
+  if (!topbar || !ribbonSection || !ribbon || !hero || !footer) return;
+
+  const pillsHtml = CONSOLE_FILTERS.map((item) => {
+    const active = state.activeFilter === item.key;
+    return `
+      <button
+        type="button"
+        class="console-cat-btn"
+        data-console-filter="${item.key}"
+        aria-pressed="${active ? "true" : "false"}"
+      >${escapeHtml(item.label)}</button>
+    `;
+  }).join("");
+
+  const padHtml = state.controllerConnected
+    ? `
+      <div class="console-pad-indicator" title="${escapeHtml(state.controllerName || "Controller Connected")}">
+        <span class="console-pad-dot"></span>
+        ${icons.gamepad}
+        <span>Controller Connected</span>
+      </div>
+    `
+    : "";
+
+  topbar.innerHTML = `
+    <div class="console-nav-left">
+      <span class="console-brand-pill" aria-hidden="true">${icons.brandZ}</span>
+      <span class="console-shoulder-hint" aria-hidden="true">L1</span>
+      <nav class="console-cat-pills" aria-label="Console categories">${pillsHtml}</nav>
+      <span class="console-shoulder-hint" aria-hidden="true">R1</span>
+    </div>
+    <div class="console-nav-right">
+      ${padHtml}
+      <span class="console-clock" id="console-clock">${formatClockNow()}</span>
+      <button type="button" class="console-exit-btn" id="btn-console-exit" title="Exit Console Mode (Esc / F11)">
+        <span>Desktop</span>
+      </button>
+    </div>
+  `;
+
+  const selected =
+    visibleGames.find((g) => g.id === state.selectedGameId) ?? visibleGames[0] ?? null;
+
+  if (!selected) {
+    clearConsoleHeroRotationTimer();
+    activeConsoleFocusedGameId = null;
+    ribbonSection.hidden = true;
+    currentConsoleRibbonSig = "";
+    lastRenderedConsoleGameId = null;
+    hero.classList.remove("is-switching");
+    hero.innerHTML = `
+      <div class="console-empty">
+        <h2>No titles in ${escapeHtml(FILTER_TITLES[state.activeFilter])}</h2>
+        <p>Press <strong>L1</strong> / <strong>R1</strong> or select another category pill above to browse your library.</p>
+      </div>
+    `;
+    footer.innerHTML = `
+      <div class="console-hints">
+        <span class="console-hint-item"><span class="console-keycap">L1 / R1</span><span>Filter</span></span>
+        <span class="console-hint-item"><span class="console-keycap">O / B</span><span>Exit</span></span>
+      </div>
+      <div class="console-counter">0 / 0</div>
+    `;
+    return;
+  }
+
+  ribbonSection.hidden = false;
+  const focusedCover = getCoverUrl(selected);
+  updateConsoleBackdrop(selected, focusedCover);
+
+  const nextSig = visibleGames
+    .map(
+      (g) =>
+        `${g.id}:${getCoverUrl(g)}:${g.favorite ? 1 : 0}:${state.runningGameId === g.id ? 1 : 0}`
+    )
+    .join("|");
+
+  if (nextSig !== currentConsoleRibbonSig) {
+    currentConsoleRibbonSig = nextSig;
+    ribbon.innerHTML = visibleGames
+      .map((g) => {
+        const isSel = g.id === selected.id;
+        const isRun = g.id === state.runningGameId;
+        const cover = getCoverUrl(g);
+        const fallback = getFallbackCoverUrl(g);
+        const landscape = isLandscapeCoverUrl(cover);
+        return `
+          <button
+            type="button"
+            class="console-tile${landscape ? " is-landscape" : ""}"
+            role="option"
+            data-console-game-id="${escapeHtml(g.id)}"
+            aria-selected="${isSel ? "true" : "false"}"
+            aria-label="${escapeHtml(g.title)}"
+          >
+            <img class="console-tile-bg" src="${cover}" data-fallback="${fallback}" alt="" aria-hidden="true" />
+            <img class="console-tile-img" src="${cover}" data-fallback="${fallback}" alt="" loading="lazy" />
+            ${g.favorite ? `<span class="console-tile-fav" aria-hidden="true">${icons.starFilled}</span>` : ""}
+            ${isRun ? `<span class="console-tile-running">RUN</span>` : ""}
+          </button>
+        `;
+      })
+      .join("");
+  } else {
+    for (const node of Array.from(ribbon.querySelectorAll<HTMLElement>(".console-tile"))) {
+      const isSel = node.dataset.consoleGameId === selected.id;
+      node.setAttribute("aria-selected", isSel ? "true" : "false");
+    }
+  }
+
+  const focusedTile = ribbon.querySelector<HTMLElement>(
+    `[data-console-game-id="${CSS.escape(selected.id)}"]`
+  );
+  focusedTile?.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+
+  const isHeroSwitching =
+    lastRenderedConsoleGameId !== null && lastRenderedConsoleGameId !== selected.id;
+  lastRenderedConsoleGameId = selected.id;
+
+  const isRunning = state.runningGameId === selected.id;
+  const hrs = effectivePlaytimeHours(selected);
+  const playtimeText = hrs * 60 < 60 ? formatPlaytime(hrs) : `${hrs.toFixed(1)} h`;
+  const playLabel = isRunning ? "Stop" : selected.installed ? "Play" : "Install / Launch";
+  const playIcon = isRunning ? icons.stop : icons.play;
+  const fpsStatHtml =
+    selected.avgFps !== null
+      ? `<span class="console-stat-sep" aria-hidden="true">&middot;</span><span class="console-stat-item"><span class="console-stat-label">Avg. FPS</span><span class="console-stat-val">${Math.round(selected.avgFps)} fps</span></span>`
+      : "";
+
+  const isLaunchingPulse = Date.now() < consoleLaunchPulseUntil;
+
+  hero.classList.remove("is-switching");
+  if (isHeroSwitching) {
+    // Minimal class reflow re-triggers staggered hero child animations without touching the ribbon
+    void hero.offsetWidth;
+    hero.classList.add("is-switching");
+  }
+
+  hero.innerHTML = `
+    <div class="console-hero-badges">
+      ${renderPlatformPill(selected.platform)}
+      <span class="console-source-text">${escapeHtml(selected.sourceLabel)}</span>
+      ${isRunning ? `<span class="console-running-pill">Running</span>` : ""}
+      ${selected.favorite ? `<span class="console-fav-pill">${icons.starFilled}<span>Favorite</span></span>` : ""}
+    </div>
+    <h1 class="console-hero-title">${escapeHtml(selected.title)}</h1>
+    <div class="console-hero-stats">
+      <span class="console-stat-item"><span class="console-stat-label">Playtime</span><span class="console-stat-val">${escapeHtml(playtimeText)}</span></span>
+      ${fpsStatHtml}
+      <span class="console-stat-sep" aria-hidden="true">&middot;</span>
+      <span class="console-stat-item"><span class="console-stat-label">Last Played</span><span class="console-stat-val">${escapeHtml(formatLastPlayed(selected.lastPlayedIso))}</span></span>
+    </div>
+    <div class="console-hero-actions">
+      <button type="button" class="console-play-btn${isLaunchingPulse ? " is-launching" : ""}" id="btn-console-play">
+        ${playIcon}
+        <span>${playLabel}</span>
+      </button>
+      <button type="button" class="console-sec-btn" id="btn-console-fav">
+        ${selected.favorite ? icons.starFilled : icons.pin}
+        <span>${selected.favorite ? "Favorited" : "Favorite"}</span>
+      </button>
+    </div>
+  `;
+
+  const selIdx = visibleGames.findIndex((g) => g.id === selected.id);
+  footer.innerHTML = `
+    <div class="console-hints" aria-label="Controller and keyboard shortcuts">
+      <span class="console-hint-item"><span class="console-keycap">D-Pad</span><span>Move</span></span>
+      <span class="console-hint-item"><span class="console-keycap">X / A</span><span>Play</span></span>
+      <span class="console-hint-item"><span class="console-keycap">&#9651; / Y</span><span>Favorite</span></span>
+      <span class="console-hint-item"><span class="console-keycap">L1 / R1</span><span>Filter</span></span>
+      <span class="console-hint-item"><span class="console-keycap">O / B</span><span>Exit</span></span>
+    </div>
+    <div class="console-counter">${selIdx + 1} / ${visibleGames.length}</div>
+  `;
+}
+
+async function triggerPlayWithConsolePulse(): Promise<void> {
+  if (state.consoleMode) {
+    consoleLaunchPulseUntil = Date.now() + 450;
+    const playBtn = document.getElementById("btn-console-play");
+    if (playBtn) {
+      playBtn.classList.remove("is-launching");
+      void playBtn.offsetWidth;
+      playBtn.classList.add("is-launching");
+    }
+    window.setTimeout(() => {
+      if (Date.now() >= consoleLaunchPulseUntil) {
+        document.getElementById("btn-console-play")?.classList.remove("is-launching");
+      }
+    }, 460);
+  }
+  await handlePlayOrStop();
+}
+
+async function setConsoleMode(enabled: boolean): Promise<void> {
+  if (state.consoleMode === enabled) return;
+  state.consoleMode = enabled;
+  closeContextMenu();
+  state.moreMenuOpen = false;
+  state.sidebarDrawerOpen = false;
+  state.inspectorDrawerOpen = false;
+  if (enabled) {
+    state.modal = { kind: "none" };
+    // Reset lastRenderedConsoleGameId so initial enter uses the container enter transition cleanly
+    lastRenderedConsoleGameId = null;
+    activeConsoleFocusedGameId = null;
+    if (!CONSOLE_FILTERS.some((f) => f.key === state.activeFilter)) {
+      state.activeFilter = "installed";
+    }
+  } else {
+    clearConsoleHeroRotationTimer();
+    activeConsoleFocusedGameId = null;
+  }
+  updateWorkspaceRegions();
+  await setAppFullscreen(enabled);
+}
+
+async function toggleSelectedGameFavorite(): Promise<void> {
+  const game = state.games.find((g) => g.id === state.selectedGameId);
+  if (!game || game.blacklisted) return;
+  game.favorite = !game.favorite;
+  await persistGames(state.games, state.catalogOrigin);
+  pushToast(
+    game.favorite
+      ? `Added ${game.title} to Favorites`
+      : `Removed ${game.title} from Favorites`
+  );
+  updateWorkspaceRegions();
+}
+
+function cycleCategoryFilter(delta: -1 | 1): void {
+  const curIdx = CONSOLE_FILTERS.findIndex((f) => f.key === state.activeFilter);
+  const baseIdx = curIdx < 0 ? 0 : curIdx;
+  const nextIdx = (baseIdx + delta + CONSOLE_FILTERS.length) % CONSOLE_FILTERS.length;
+  state.activeFilter = CONSOLE_FILTERS[nextIdx].key;
+  closeContextMenu();
+  updateWorkspaceRegions();
+}
+
+function moveGameSelection(dir: GamepadDirection, preserveDomItemFocus = false): void {
+  const visible = getVisibleGames();
+  if (visible.length === 0) return;
+  closeContextMenu();
+
+  const curIdx = visible.findIndex((g) => g.id === state.selectedGameId);
+  let nextIdx = curIdx < 0 ? 0 : curIdx;
+
+  if (curIdx >= 0) {
+    if (state.consoleMode) {
+      if (dir === "right" || dir === "down") {
+        nextIdx = Math.min(visible.length - 1, curIdx + 1);
+      } else {
+        nextIdx = Math.max(0, curIdx - 1);
+      }
+    } else {
+      let step = 1;
+      if (state.viewMode === "grid" && (dir === "down" || dir === "up")) {
+        const cards = Array.from(
+          document.querySelectorAll<HTMLElement>(".poster-grid .poster-card")
+        );
+        if (cards.length > 1) {
+          const firstTop = cards[0].offsetTop;
+          let cols = 1;
+          while (cols < cards.length && Math.abs(cards[cols].offsetTop - firstTop) < 8) {
+            cols += 1;
+          }
+          step = cols;
+        }
+      }
+
+      if (dir === "right" || dir === "down") {
+        nextIdx = Math.min(visible.length - 1, curIdx + step);
+      } else {
+        nextIdx = Math.max(0, curIdx - step);
+      }
+    }
+  }
+
+  const targetGame = visible[nextIdx];
+  if (!targetGame) return;
+  selectGame(targetGame.id, false);
+
+  if (!state.consoleMode) {
+    const newEl = document.querySelector<HTMLElement>(
+      `[data-game-id="${CSS.escape(targetGame.id)}"]`
+    );
+    newEl?.scrollIntoView({ block: "nearest" });
+    if (preserveDomItemFocus) {
+      newEl?.focus({ preventScroll: true });
+    }
+  }
+}
+
+function renderContextMenu(): void {
+  const root = document.getElementById("context-menu-root");
+  if (!root) return;
+  if (!state.contextMenu) {
+    root.innerHTML = "";
+    return;
+  }
+  const game = state.games.find((g) => g.id === state.contextMenu?.gameId);
+  if (!game) {
+    state.contextMenu = null;
+    root.innerHTML = "";
+    return;
+  }
+
+  const isRunning = state.runningGameId === game.id;
+  const playLabel = isRunning ? "Stop" : "Play";
+  const playIcon = isRunning ? icons.stop : icons.play;
+  const favLabel = game.favorite ? "Remove from Favorites" : "Add to Favorites";
+  const hideLabel = game.hidden ? "Unhide Game" : "Hide Game";
+  const hideIcon = game.hidden ? icons.unhide : icons.hide;
+
+  root.innerHTML = `
+    <div
+      class="context-menu"
+      id="game-context-menu"
+      role="menu"
+      aria-label="${escapeHtml(game.title)} actions"
+      style="left:${Math.round(state.contextMenu.x)}px;top:${Math.round(state.contextMenu.y)}px"
+    >
+      <div class="context-menu-header">${escapeHtml(game.title)}</div>
+      <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="play">
+        <span class="context-menu-icon">${playIcon}</span>
+        <span>${playLabel}</span>
+      </button>
+      <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="toggle-favorite">
+        <span class="context-menu-icon">${icons.pin}</span>
+        <span>${favLabel}</span>
+      </button>
+      <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="change-cover">
+        <span class="context-menu-icon">${icons.grid}</span>
+        <span>Change Cover...</span>
+      </button>
+      <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="open-folder">
+        <span class="context-menu-icon">${icons.folder}</span>
+        <span>Open Folder</span>
+      </button>
+      <div class="context-menu-sep" role="separator"></div>
+      <button type="button" class="context-menu-item" role="menuitem" data-ctx-action="toggle-hide">
+        <span class="context-menu-icon">${hideIcon}</span>
+        <span>${hideLabel}</span>
+      </button>
+    </div>
+  `;
+}
+
+function closeContextMenu(): void {
+  if (!state.contextMenu) return;
+  state.contextMenu = null;
+  renderContextMenu();
+}
+
 function renderToastRegion(): void {
   const el = document.getElementById("toast-region");
   if (!el) return;
-  el.innerHTML = state.toasts
-    .map((t) => `<div class="toast-msg">${escapeHtml(t.text)}</div>`)
-    .join("");
+
+  const activeIds = new Set(state.toasts.map((t) => String(t.id)));
+  for (const child of Array.from(el.children)) {
+    const htmlChild = child as HTMLElement;
+    if (!activeIds.has(htmlChild.dataset.toastId ?? "")) {
+      htmlChild.remove();
+    }
+  }
+
+  for (const t of state.toasts) {
+    const key = String(t.id);
+    let node = el.querySelector<HTMLElement>(`[data-toast-id="${key}"]`);
+    if (!node) {
+      node = document.createElement("div");
+      node.dataset.toastId = key;
+      node.className = `toast-msg${t.tone === "error" ? " toast-msg-error" : ""}`;
+      node.textContent = t.text;
+      el.appendChild(node);
+    }
+    node.classList.toggle("is-leaving", Boolean(t.leaving));
+  }
 }
 
 function syncHeaderControls(): void {
@@ -1457,9 +2265,18 @@ function syncHeaderControls(): void {
   const syncBtn = document.getElementById("btn-sync") as HTMLButtonElement | null;
   const syncIconWrap = document.getElementById("sync-icon-wrap");
   const syncLabel = document.getElementById("sync-btn-label");
-  if (syncBtn) syncBtn.disabled = state.isSyncing;
-  if (syncIconWrap) syncIconWrap.classList.toggle("sync-spinning", state.isSyncing);
-  if (syncLabel) syncLabel.textContent = state.isSyncing ? "Syncing..." : "Sync";
+  const busySyncOrCovers = state.isSyncing || state.coverProgress !== null;
+  if (syncBtn) syncBtn.disabled = busySyncOrCovers;
+  if (syncIconWrap) syncIconWrap.classList.toggle("sync-spinning", busySyncOrCovers);
+  if (syncLabel) {
+    if (state.isSyncing) {
+      syncLabel.textContent = "Syncing...";
+    } else if (state.coverProgress) {
+      syncLabel.textContent = `Covers ${state.coverProgress.done}/${state.coverProgress.total}`;
+    } else {
+      syncLabel.textContent = "Sync";
+    }
+  }
 
   const scrim = document.getElementById("drawer-scrim");
   if (scrim) {
@@ -1476,12 +2293,14 @@ function updateWorkspaceRegions(): void {
   renderInspector();
   renderStatusStrip();
   renderModal();
+  renderContextMenu();
+  renderConsoleOverlay(visibleGames);
 }
 
 type SyncScope = "all" | "steam" | "epic" | "amd";
 
 async function runLibrarySync(simulateError = false, scope: SyncScope = "all"): Promise<void> {
-  if (state.isSyncing) return;
+  if (state.isSyncing || state.coverProgress !== null) return;
   state.isSyncing = true;
   state.syncError = null;
   updateWorkspaceRegions();
@@ -1492,6 +2311,7 @@ async function runLibrarySync(simulateError = false, scope: SyncScope = "all"): 
     state.isSyncing = false;
     state.syncError =
       "AMD Adrenalin telemetry pipe timed out while reading frame log. Store manifests remain cached.";
+    pushToast(state.syncError, "error");
     updateWorkspaceRegions();
     return;
   }
@@ -1530,8 +2350,10 @@ async function runLibrarySync(simulateError = false, scope: SyncScope = "all"): 
     }
   } catch (err) {
     state.syncError = `Sync failed: ${String(err)}`;
+    pushToast(state.syncError, "error");
   } finally {
     state.isSyncing = false;
+    heroAttemptedIds.clear();
     updateWorkspaceRegions();
     void hydrateCovers();
   }
@@ -1544,7 +2366,7 @@ async function handlePlayOrStop(): Promise<void> {
   if (state.runningGameId === game.id) {
     if (isTauriRuntime()) {
       const res = await stopGameProcess();
-      if (!res.ok) pushToast(res.message);
+      if (!res.ok) pushToast(res.message, "error");
       return; // game-running-changed clears the state once the process exits
     }
     state.runningGameId = null;
@@ -1563,6 +2385,7 @@ async function handlePlayOrStop(): Promise<void> {
   const result = await launchGameProcess(game.id, exe, args);
   if (!result.ok) {
     state.syncError = result.message;
+    pushToast(result.message, "error");
     updateWorkspaceRegions();
     return;
   }
@@ -1577,11 +2400,33 @@ async function handlePlayOrStop(): Promise<void> {
 const coverPathById = new Map<string, string>();
 const coverInFlight = new Set<string>();
 
+async function hydrateHeroBackdrops(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  for (const g of state.games) {
+    syncCachedHeroPathsOnGame(g);
+  }
+  const queue = state.games.filter(
+    (g) =>
+      (!g.heroPaths || g.heroPaths.length === 0) &&
+      !heroAttemptedIds.has(g.id) &&
+      canFetchHeroBackdrop(g)
+  );
+  if (queue.length === 0) return;
+
+  const worker = async (): Promise<void> => {
+    for (let g = queue.shift(); g; g = queue.shift()) {
+      await requestHeroBackdropOnce(g);
+    }
+  };
+  await Promise.all([worker(), worker()]);
+}
+
 async function hydrateCovers(): Promise<void> {
   if (!isTauriRuntime()) return;
   for (const g of state.games) {
     const known = coverPathById.get(g.id);
     if (known) g.cachedCoverPath = known;
+    syncCachedHeroPathsOnGame(g);
   }
   const pending = state.games.filter(
     (g) =>
@@ -1590,7 +2435,13 @@ async function hydrateCovers(): Promise<void> {
       !g.cachedCoverPath &&
       !coverInFlight.has(g.id)
   );
-  if (pending.length === 0) return;
+  if (pending.length === 0) {
+    void hydrateHeroBackdrops();
+    return;
+  }
+
+  state.coverProgress = { done: 0, total: pending.length };
+  syncHeaderControls();
 
   let changed = false;
   const queue = [...pending];
@@ -1606,11 +2457,56 @@ async function hydrateCovers(): Promise<void> {
         }
       } finally {
         coverInFlight.delete(g.id);
+        if (state.coverProgress) {
+          state.coverProgress.done = Math.min(
+            state.coverProgress.total,
+            state.coverProgress.done + 1
+          );
+          syncHeaderControls();
+        }
       }
     }
   };
-  await Promise.all([worker(), worker(), worker(), worker()]);
+  try {
+    await Promise.all([worker(), worker(), worker(), worker()]);
+  } finally {
+    state.coverProgress = null;
+    syncHeaderControls();
+  }
   if (changed) updateWorkspaceRegions();
+  void hydrateHeroBackdrops();
+}
+
+async function applyCustomCoverPicker(game: GameEntry): Promise<void> {
+  try {
+    const chosen = await pickCustomCover(game.id);
+    if (!chosen) return;
+    game.customCoverUrl = chosen;
+    game.coverCacheBust = Date.now();
+    updateWorkspaceRegions();
+    pushToast(`Updated cover for ${game.title}`);
+  } catch (err) {
+    pushToast(`Cover update failed: ${String(err)}`, "error");
+  }
+}
+
+async function applyResetCustomCover(game: GameEntry): Promise<void> {
+  try {
+    const restoredPath = await resetCustomCover(game.id);
+    game.customCoverUrl = undefined;
+    if (restoredPath) {
+      coverPathById.set(game.id, restoredPath);
+      game.cachedCoverPath = restoredPath;
+    } else {
+      coverPathById.delete(game.id);
+      game.cachedCoverPath = undefined;
+    }
+    game.coverCacheBust = Date.now();
+    updateWorkspaceRegions();
+    pushToast(`Reset cover for ${game.title}`);
+  } catch (err) {
+    pushToast(`Reset cover failed: ${String(err)}`, "error");
+  }
 }
 
 async function wireGameEvents(): Promise<void> {
@@ -1650,6 +2546,49 @@ function attachDelegatedEvents(): void {
   app.addEventListener("click", async (ev) => {
     const target = ev.target as HTMLElement | null;
     if (!target) return;
+
+    const ctxBtn = target.closest("[data-ctx-action]") as HTMLElement | null;
+    if (ctxBtn && state.contextMenu) {
+      const act = ctxBtn.dataset.ctxAction;
+      const game = state.games.find((g) => g.id === state.contextMenu?.gameId);
+      closeContextMenu();
+      if (!game) return;
+      selectGame(game.id, false);
+
+      if (act === "play") {
+        await handlePlayOrStop();
+      } else if (act === "toggle-favorite") {
+        game.favorite = !game.favorite;
+        await persistGames(state.games, state.catalogOrigin);
+        pushToast(
+          game.favorite
+            ? `Added ${game.title} to Favorites`
+            : `Removed ${game.title} from Favorites`
+        );
+        updateWorkspaceRegions();
+      } else if (act === "change-cover") {
+        await applyCustomCoverPicker(game);
+      } else if (act === "open-folder") {
+        const res = isTauriRuntime()
+          ? await openGameDir(game.id)
+          : await openFolderTarget(game.installDir || game.executable);
+        pushToast(res.message, res.ok ? "info" : "error");
+      } else if (act === "toggle-hide") {
+        game.hidden = !game.hidden;
+        await persistGames(state.games, state.catalogOrigin);
+        pushToast(
+          game.hidden
+            ? `Moved ${game.title} to Hidden`
+            : `Restored ${game.title} to Library`
+        );
+        updateWorkspaceRegions();
+      }
+      return;
+    }
+
+    if (state.contextMenu && !target.closest("#game-context-menu")) {
+      closeContextMenu();
+    }
 
     if (state.moreMenuOpen && !target.closest("#btn-inspector-more") && !target.closest(".more-menu")) {
       state.moreMenuOpen = false;
@@ -1716,6 +2655,47 @@ function attachDelegatedEvents(): void {
     if (target.closest("#btn-view-list")) {
       state.viewMode = "list";
       updateWorkspaceRegions();
+      return;
+    }
+
+    if (target.closest("#btn-console-mode")) {
+      await setConsoleMode(!state.consoleMode);
+      return;
+    }
+
+    if (target.closest("#btn-console-exit")) {
+      await setConsoleMode(false);
+      return;
+    }
+
+    if (target.closest("#btn-console-play")) {
+      await triggerPlayWithConsolePulse();
+      return;
+    }
+
+    if (target.closest("#btn-console-fav")) {
+      await toggleSelectedGameFavorite();
+      return;
+    }
+
+    const consoleFilterBtn = target.closest("[data-console-filter]") as HTMLElement | null;
+    if (consoleFilterBtn) {
+      const key = consoleFilterBtn.dataset.consoleFilter as FilterKey | undefined;
+      if (key) {
+        state.activeFilter = key;
+        updateWorkspaceRegions();
+      }
+      return;
+    }
+
+    const consoleTile = target.closest("[data-console-game-id]") as HTMLElement | null;
+    if (consoleTile?.dataset.consoleGameId) {
+      const gid = consoleTile.dataset.consoleGameId;
+      if (state.selectedGameId === gid) {
+        await triggerPlayWithConsolePulse();
+      } else {
+        selectGame(gid, false);
+      }
       return;
     }
 
@@ -1816,6 +2796,16 @@ function attachDelegatedEvents(): void {
       return;
     }
 
+    const quickPlayBtn = target.closest("[data-quick-play]") as HTMLElement | null;
+    if (quickPlayBtn) {
+      const gid = quickPlayBtn.dataset.quickPlay;
+      if (gid) {
+        selectGame(gid, false);
+        await handlePlayOrStop();
+      }
+      return;
+    }
+
     const cardOrRow = target.closest("[data-game-id]") as HTMLElement | null;
     if (cardOrRow) {
       const gid = cardOrRow.dataset.gameId;
@@ -1836,7 +2826,7 @@ function attachDelegatedEvents(): void {
         const res = isTauriRuntime()
           ? await openGameDir(game.id)
           : await openFolderTarget(game.installDir || game.executable);
-        pushToast(res.message);
+        pushToast(res.message, res.ok ? "info" : "error");
       }
       return;
     }
@@ -1875,6 +2865,10 @@ function attachDelegatedEvents(): void {
         await persistGames(state.games, state.catalogOrigin);
         pushToast(game.installed ? `Marked ${game.title} as installed` : `Marked ${game.title} as not installed`);
         updateWorkspaceRegions();
+      } else if (act === "change-cover") {
+        await applyCustomCoverPicker(game);
+      } else if (act === "reset-cover") {
+        await applyResetCustomCover(game);
       } else if (act === "edit-metadata") {
         state.modal = { kind: "edit-metadata", gameId: game.id };
         renderModal();
@@ -1892,6 +2886,38 @@ function attachDelegatedEvents(): void {
         );
         updateWorkspaceRegions();
         if (!game.blacklisted) void hydrateCovers();
+      }
+      return;
+    }
+
+    if (target.closest("#btn-pick-cover-modal") && state.modal.kind === "edit-metadata") {
+      const game = state.games.find((g) => g.id === (state.modal as { gameId: string }).gameId);
+      if (game) {
+        try {
+          const chosen = await pickCustomCover(game.id);
+          if (chosen) {
+            game.customCoverUrl = chosen;
+            game.coverCacheBust = Date.now();
+            const input = document.getElementById("meta-cover") as HTMLInputElement | null;
+            if (input) input.value = chosen;
+            renderSidebar();
+            renderMainPane(getVisibleGames());
+            renderInspector();
+            pushToast(`Updated cover for ${game.title}`);
+          }
+        } catch (err) {
+          pushToast(`Cover update failed: ${String(err)}`);
+        }
+      }
+      return;
+    }
+
+    if (target.closest("#btn-reset-cover-modal") && state.modal.kind === "edit-metadata") {
+      const game = state.games.find((g) => g.id === (state.modal as { gameId: string }).gameId);
+      if (game) {
+        await applyResetCustomCover(game);
+        const input = document.getElementById("meta-cover") as HTMLInputElement | null;
+        if (input) input.value = "";
       }
       return;
     }
@@ -1923,6 +2949,7 @@ function attachDelegatedEvents(): void {
         steamgriddbApiKey: sgdbKey.trim(),
       };
       await saveSyncSettings(state.syncSettings);
+      heroAttemptedIds.clear();
       pushToast("Saved scanner settings");
       void hydrateCovers();
       return;
@@ -1956,6 +2983,7 @@ function attachDelegatedEvents(): void {
         }
       } catch (err) {
         state.backupError = String(err);
+        pushToast(state.backupError, "error");
       } finally {
         state.backupBusy = "none";
         renderModal();
@@ -1983,6 +3011,7 @@ function attachDelegatedEvents(): void {
         }
       } catch (err) {
         state.backupError = String(err);
+        pushToast(state.backupError, "error");
       } finally {
         state.backupBusy = "none";
         renderModal();
@@ -2005,6 +3034,7 @@ function attachDelegatedEvents(): void {
         pushToast("Saved Discord backup settings");
       } catch (err) {
         state.backupError = String(err);
+        pushToast(state.backupError, "error");
       } finally {
         state.backupBusy = "none";
         renderModal();
@@ -2029,6 +3059,7 @@ function attachDelegatedEvents(): void {
         pushToast(res.statusText);
       } catch (err) {
         state.backupError = String(err);
+        pushToast(state.backupError, "error");
       } finally {
         state.backupBusy = "none";
         renderModal();
@@ -2092,10 +3123,63 @@ function attachDelegatedEvents(): void {
 
   app.addEventListener("dblclick", async (ev) => {
     const target = ev.target as HTMLElement | null;
+    if (target?.closest("[data-quick-play]")) return;
     const cardOrRow = target?.closest("[data-game-id]") as HTMLElement | null;
     if (cardOrRow?.dataset.gameId) {
+      closeContextMenu();
       selectGame(cardOrRow.dataset.gameId, false);
       await handlePlayOrStop();
+    }
+  });
+
+  app.addEventListener("contextmenu", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target || state.modal.kind !== "none") return;
+    const cardOrRow = target.closest("[data-game-id]") as HTMLElement | null;
+    if (!cardOrRow?.dataset.gameId) {
+      if (state.contextMenu) closeContextMenu();
+      return;
+    }
+    ev.preventDefault();
+    const gid = cardOrRow.dataset.gameId;
+    state.moreMenuOpen = false;
+    if (state.selectedGameId !== gid) {
+      selectGame(gid, false);
+    }
+    const menuWidth = 208;
+    const menuHeight = 206;
+    const x = Math.max(8, Math.min(ev.clientX, window.innerWidth - menuWidth - 8));
+    const y = Math.max(8, Math.min(ev.clientY, window.innerHeight - menuHeight - 8));
+    state.contextMenu = { gameId: gid, x, y };
+    renderContextMenu();
+  });
+
+  document.addEventListener(
+    "scroll",
+    () => {
+      if (state.contextMenu) closeContextMenu();
+    },
+    true
+  );
+  window.addEventListener("resize", () => {
+    if (state.contextMenu) closeContextMenu();
+  });
+  window.addEventListener("blur", () => {
+    if (state.contextMenu) closeContextMenu();
+    clearConsoleHeroRotationTimer();
+  });
+  window.addEventListener("focus", () => {
+    if (state.consoleMode && state.selectedGameId) {
+      const focused = state.games.find((g) => g.id === state.selectedGameId);
+      if (focused) scheduleConsoleHeroRotation(focused);
+    }
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      clearConsoleHeroRotationTimer();
+    } else if (state.consoleMode && state.selectedGameId) {
+      const focused = state.games.find((g) => g.id === state.selectedGameId);
+      if (focused) scheduleConsoleHeroRotation(focused);
     }
   });
 
@@ -2169,6 +3253,9 @@ function attachDelegatedEvents(): void {
       game.playtimeHours = Number.isFinite(hoursVal) && hoursVal >= 0 ? hoursVal : 0;
       game.avgFps = fpsRaw ? Math.max(1, Number(fpsRaw)) : null;
       game.installDir = dirVal;
+      if (game.customCoverUrl !== (coverVal || undefined)) {
+        game.coverCacheBust = Date.now();
+      }
       game.customCoverUrl = coverVal || undefined;
 
       state.modal = { kind: "none" };
@@ -2254,7 +3341,17 @@ function attachDelegatedEvents(): void {
           activeEl.tagName === "SELECT")
     );
 
+    if (ev.key === "F11") {
+      ev.preventDefault();
+      void setConsoleMode(!state.consoleMode);
+      return;
+    }
+
     if (ev.key === "Escape") {
+      if (state.contextMenu) {
+        closeContextMenu();
+        return;
+      }
       if (state.modal.kind !== "none") {
         state.modal = { kind: "none" };
         renderModal();
@@ -2265,30 +3362,120 @@ function attachDelegatedEvents(): void {
         renderInspector();
         return;
       }
+      if (state.consoleMode) {
+        ev.preventDefault();
+        void setConsoleMode(false);
+        return;
+      }
       if (state.sidebarDrawerOpen || state.inspectorDrawerOpen) {
         state.sidebarDrawerOpen = false;
         state.inspectorDrawerOpen = false;
         updateWorkspaceRegions();
         return;
       }
-      if (activeEl?.id === "global-search" && state.searchQuery) {
-        state.searchQuery = "";
-        updateWorkspaceRegions();
+      if (activeEl?.id === "global-search") {
+        if (state.searchQuery) {
+          state.searchQuery = "";
+          updateWorkspaceRegions();
+        }
+        searchInput?.blur();
         return;
       }
     }
 
-    if (ev.key === "/" && !isInputFocused && state.modal.kind === "none") {
+    if (
+      state.consoleMode &&
+      !isInputFocused &&
+      state.modal.kind === "none" &&
+      (ev.key === "[" || ev.key === "]" || ev.key === "PageUp" || ev.key === "PageDown")
+    ) {
       ev.preventDefault();
-      searchInput?.focus();
+      cycleCategoryFilter(ev.key === "[" || ev.key === "PageUp" ? -1 : 1);
       return;
     }
 
-    const rowTarget = activeEl?.closest("tr[data-game-id]") as HTMLElement | null;
-    if (rowTarget && (ev.key === "Enter" || ev.key === " ")) {
+    if (
+      state.consoleMode &&
+      !isInputFocused &&
+      state.modal.kind === "none" &&
+      ev.key.toLowerCase() === "f" &&
+      !ev.ctrlKey &&
+      !ev.metaKey
+    ) {
       ev.preventDefault();
-      const gid = rowTarget.dataset.gameId;
+      void toggleSelectedGameFavorite();
+      return;
+    }
+
+    if (
+      (ev.ctrlKey || ev.metaKey) &&
+      ev.key.toLowerCase() === "f" &&
+      state.modal.kind === "none" &&
+      !state.consoleMode
+    ) {
+      ev.preventDefault();
+      closeContextMenu();
+      searchInput?.focus();
+      searchInput?.select();
+      return;
+    }
+
+    if (ev.key === "/" && !isInputFocused && state.modal.kind === "none" && !state.consoleMode) {
+      ev.preventDefault();
+      closeContextMenu();
+      searchInput?.focus();
+      searchInput?.select();
+      return;
+    }
+
+    if (
+      !isInputFocused &&
+      state.modal.kind === "none" &&
+      (ev.key === "ArrowRight" ||
+        ev.key === "ArrowLeft" ||
+        ev.key === "ArrowDown" ||
+        ev.key === "ArrowUp")
+    ) {
+      ev.preventDefault();
+      const dir: GamepadDirection =
+        ev.key === "ArrowRight"
+          ? "right"
+          : ev.key === "ArrowLeft"
+            ? "left"
+            : ev.key === "ArrowDown"
+              ? "down"
+              : "up";
+      const hadItemFocus = Boolean(activeEl?.closest("[data-game-id]"));
+      moveGameSelection(dir, hadItemFocus);
+      return;
+    }
+
+    const itemTarget = activeEl?.closest("[data-game-id]") as HTMLElement | null;
+    if (itemTarget && ev.key === " " && !isInputFocused && state.modal.kind === "none") {
+      ev.preventDefault();
+      const gid = itemTarget.dataset.gameId;
       if (gid) selectGame(gid, true);
+      return;
+    }
+
+    const isStandaloneButtonOrLink = Boolean(
+      activeEl &&
+        (activeEl.tagName === "BUTTON" || activeEl.tagName === "A") &&
+        !activeEl.hasAttribute("data-game-id")
+    );
+    if (
+      ev.key === "Enter" &&
+      !isInputFocused &&
+      !isStandaloneButtonOrLink &&
+      state.modal.kind === "none" &&
+      !state.contextMenu &&
+      state.selectedGameId
+    ) {
+      ev.preventDefault();
+      if (itemTarget?.dataset.gameId && itemTarget.dataset.gameId !== state.selectedGameId) {
+        selectGame(itemTarget.dataset.gameId, false);
+      }
+      void triggerPlayWithConsolePulse();
     }
   });
 }
@@ -2302,6 +3489,75 @@ async function bootstrap(): Promise<void> {
   app.innerHTML = buildShellMarkup();
   attachDelegatedEvents();
   updateWorkspaceRegions();
+
+  // Live clock tick inside Console Mode
+  window.setInterval(() => {
+    if (!state.consoleMode) {
+    clearConsoleHeroRotationTimer();
+    activeConsoleFocusedGameId = null;
+    return;
+  }
+    const clockEl = document.getElementById("console-clock");
+    if (clockEl) clockEl.textContent = formatClockNow();
+  }, 15000);
+
+  // Native HTML5 Gamepad API controller integration (DualShock 4 / DualSense / Xbox / DS4Windows)
+  installGamepadController({
+    onMove: (dir) => {
+      if (state.modal.kind !== "none") return;
+      moveGameSelection(dir, false);
+    },
+    onConfirm: () => {
+      if (state.contextMenu) {
+        closeContextMenu();
+        return;
+      }
+      if (state.modal.kind !== "none") return;
+      if (state.selectedGameId) {
+        void triggerPlayWithConsolePulse();
+      }
+    },
+    onBack: () => {
+      if (state.contextMenu) {
+        closeContextMenu();
+        return;
+      }
+      if (state.modal.kind !== "none") {
+        state.modal = { kind: "none" };
+        renderModal();
+        return;
+      }
+      if (state.moreMenuOpen) {
+        state.moreMenuOpen = false;
+        renderInspector();
+        return;
+      }
+      if (state.consoleMode) {
+        void setConsoleMode(false);
+      }
+    },
+    onFavorite: () => {
+      if (state.modal.kind !== "none" || state.contextMenu) return;
+      void toggleSelectedGameFavorite();
+    },
+    onPrevFilter: () => {
+      if (state.modal.kind !== "none") return;
+      cycleCategoryFilter(-1);
+    },
+    onNextFilter: () => {
+      if (state.modal.kind !== "none") return;
+      cycleCategoryFilter(1);
+    },
+    onConnectionChange: (connected, controllerId) => {
+      const becameConnected = connected && !state.controllerConnected;
+      state.controllerConnected = connected;
+      state.controllerName = controllerId;
+      if (becameConnected) {
+        pushToast("Controller connected");
+      }
+      renderConsoleOverlay(getVisibleGames());
+    },
+  });
 
   state.customCssInfo = await loadOptionalCustomCss();
 

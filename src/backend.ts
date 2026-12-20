@@ -35,6 +35,8 @@ interface RawStoredGame {
   coverPalette: [string, string, string];
   coverMotif: string;
   customCoverUrl?: string | null;
+  heroPath?: string | null;
+  heroPaths?: string[] | null;
   mergedPlatforms?: string[] | null;
   steamPlaytimeMin?: number;
   amdPlaytimeMin?: number;
@@ -92,6 +94,12 @@ function mapStoredGame(raw: RawStoredGame): GameEntry {
   const localPlaytimeMin = raw.localPlaytimeMin ?? 0;
   const amdAvgFps = typeof raw.amdAvgFps === "number" ? raw.amdAvgFps : null;
   const avgFps = amdAvgFps ?? (typeof raw.avgFps === "number" ? raw.avgFps : null);
+  const heroPaths = Array.isArray(raw.heroPaths)
+    ? raw.heroPaths.map((p) => p.trim()).filter(Boolean)
+    : raw.heroPath?.trim()
+      ? [raw.heroPath.trim()]
+      : undefined;
+  const heroPath = heroPaths?.[0] ?? (raw.heroPath?.trim() || undefined);
 
   return {
     id: raw.id,
@@ -117,6 +125,8 @@ function mapStoredGame(raw: RawStoredGame): GameEntry {
     coverPalette: raw.coverPalette ?? ["#161b20", "#24303c", "#6c8ea8"],
     coverMotif: motif,
     customCoverUrl: raw.customCoverUrl ?? undefined,
+    heroPath,
+    heroPaths: heroPaths && heroPaths.length > 0 ? heroPaths : undefined,
     mergedPlatforms: raw.mergedPlatforms
       ? raw.mergedPlatforms.map(normalizePlatform)
       : undefined,
@@ -405,6 +415,30 @@ export async function closeAppWindow(): Promise<boolean> {
   return true;
 }
 
+export async function setAppFullscreen(fullscreen: boolean): Promise<boolean> {
+  if (isTauriRuntime()) {
+    try {
+      await getCurrentWindow().setFullscreen(fullscreen);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  if (typeof document !== "undefined") {
+    try {
+      if (fullscreen && !document.fullscreenElement) {
+        await document.documentElement.requestFullscreen();
+      } else if (!fullscreen && document.fullscreenElement) {
+        await document.exitFullscreen();
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 export async function openFolderTarget(pathStr: string): Promise<{ ok: boolean; message: string }> {
   if (isTauriRuntime()) {
     try {
@@ -488,12 +522,40 @@ export async function setGameCover(id: string, path: string): Promise<string> {
   return invoke<string>("set_game_cover", { id, path });
 }
 
+export async function pickCustomCover(id: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error("Native cover file picker requires the ZetLauncher desktop app.");
+  }
+  return invoke<string | null>("pick_custom_cover", { id });
+}
+
+export async function resetCustomCover(id: string): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>("reset_custom_cover", { id });
+}
+
 export async function ensureGameCover(id: string): Promise<string | null> {
   if (!isTauriRuntime()) return null;
   try {
     return await invoke<string | null>("ensure_game_cover", { id });
   } catch {
     return null; // keep the geometric SVG plate
+  }
+}
+
+export async function fetchHeroBackdrop(id: string): Promise<string[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    const res = await invoke<string[] | string | null>("fetch_hero_backdrop", { id });
+    if (Array.isArray(res)) {
+      return res.map((p) => p.trim()).filter(Boolean);
+    }
+    if (typeof res === "string" && res.trim()) {
+      return [res.trim()];
+    }
+    return [];
+  } catch {
+    return [];
   }
 }
 

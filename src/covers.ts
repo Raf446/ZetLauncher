@@ -44,7 +44,9 @@ export function installCoverImageHandlers(): void {
     (ev) => {
       const img = ev.target;
       if (!(img instanceof HTMLImageElement)) return;
-      if (!img.classList.contains("poster-art")) return;
+      const isDesktopPoster = img.classList.contains("poster-art");
+      const isConsoleTile = img.classList.contains("console-tile-img");
+      if (!isDesktopPoster && !isConsoleTile) return;
       if (img.naturalWidth <= 0 || img.naturalHeight <= 0) return;
 
       const landscape = img.naturalWidth > img.naturalHeight;
@@ -55,13 +57,23 @@ export function installCoverImageHandlers(): void {
         recordCoverOrientation(resolvedSrc, landscape);
       }
 
-      const wrap = img.closest(".poster-art-wrap");
-      if (!wrap) return;
-      const bg = wrap.querySelector(".poster-art-bg") as HTMLImageElement | null;
-      if (bg && landscape && resolvedSrc && bg.getAttribute("src") !== resolvedSrc) {
-        bg.src = resolvedSrc;
+      if (isDesktopPoster) {
+        const wrap = img.closest(".poster-art-wrap");
+        if (!wrap) return;
+        const bg = wrap.querySelector(".poster-art-bg") as HTMLImageElement | null;
+        if (bg && landscape && resolvedSrc && bg.getAttribute("src") !== resolvedSrc) {
+          bg.src = resolvedSrc;
+        }
+        wrap.classList.toggle("is-landscape", landscape);
+      } else {
+        const tile = img.closest(".console-tile");
+        if (!tile) return;
+        const bg = tile.querySelector(".console-tile-bg") as HTMLImageElement | null;
+        if (bg && landscape && resolvedSrc && bg.getAttribute("src") !== resolvedSrc) {
+          bg.src = resolvedSrc;
+        }
+        tile.classList.toggle("is-landscape", landscape);
       }
-      wrap.classList.toggle("is-landscape", landscape);
     },
     true
   );
@@ -117,16 +129,47 @@ export function getFallbackCoverUrl(game: GameEntry): string {
   return buildPlateUrl(game);
 }
 
+function withCacheBust(url: string, bust?: number): string {
+  if (!bust || url.startsWith("data:")) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}v=${bust}`;
+}
+
 export function getCoverUrl(game: GameEntry): string {
   const custom = game.customCoverUrl?.trim();
   if (custom) {
-    return /^(https?:|data:)/i.test(custom) ? custom : convertFileSrc(custom);
+    const base = /^(https?:|data:)/i.test(custom) ? custom : convertFileSrc(custom);
+    return withCacheBust(base, game.coverCacheBust);
   }
   if (game.cachedCoverPath) {
-    return convertFileSrc(game.cachedCoverPath);
+    return withCacheBust(convertFileSrc(game.cachedCoverPath), game.coverCacheBust);
   }
 
   return buildPlateUrl(game);
+}
+
+/** Resolves all dedicated widescreen Console Mode hero backdrops (`hero_<game_id>_0..3.<ext>`), if cached. */
+export function getHeroBackdropUrls(game: GameEntry): string[] {
+  const rawList =
+    game.heroPaths && game.heroPaths.length > 0
+      ? game.heroPaths
+      : game.heroPath?.trim()
+        ? [game.heroPath.trim()]
+        : [];
+  const seen = new Set<string>();
+  const urls: string[] = [];
+  for (const item of rawList) {
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    urls.push(/^(https?:|data:)/i.test(trimmed) ? trimmed : convertFileSrc(trimmed));
+  }
+  return urls;
+}
+
+/** Resolves the primary widescreen Console Mode hero backdrop, if cached. */
+export function getHeroBackdropUrl(game: GameEntry): string | null {
+  return getHeroBackdropUrls(game)[0] ?? null;
 }
 
 function buildPlateUrl(game: GameEntry): string {
